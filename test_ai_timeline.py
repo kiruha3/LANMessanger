@@ -1,7 +1,7 @@
 """Pi timeline behavior, using synthetic model output only."""
 import unittest
 
-from app.core.ai_timeline import Timeline, restore_messages
+from app.core.ai_timeline import Timeline, keep_message_statuses, restore_messages
 
 
 class TimelineTests(unittest.TestCase):
@@ -63,6 +63,19 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual([m["status"] for m in messages], ["stopped", "completed"])
         self.assertEqual(messages[1]["result"], "second result")
 
+    def test_error_snapshot_keeps_streamed_text_and_marks_the_current_answer(self):
+        messages = [{"id": "previous", "role": "assistant", "status": "completed", "text": "previous answer"}]
+        timeline = Timeline(messages, lambda text: text.replace("private", "[redacted]"))
+        timeline.event({"type": "message_start", "message": {"role": "assistant"}})
+        timeline.event({"type": "message_update", "assistantMessageEvent": {
+            "type": "text_delta", "delta": "partial answer"}})
+        timeline.event({"type": "message_end", "message": {"role": "assistant", "stopReason": "error",
+            "errorMessage": "connection lost: private", "content": [{"type": "text", "text": ""}]}})
+        self.assertEqual(messages[0]["status"], "completed")
+        self.assertEqual(messages[1]["text"], "partial answer")
+        self.assertEqual(messages[1]["status"], "failed")
+        self.assertEqual(messages[1]["end_detail"], "connection lost: [redacted]")
+
     def test_restore_keeps_content_order_and_tool_error(self):
         restored = restore_messages([
             {"role": "user", "content": "request"},
@@ -76,6 +89,28 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in restored], ["user", "thinking", "assistant", "tool", "assistant"])
         self.assertEqual(restored[3]["status"], "failed")
         self.assertEqual(restored[3]["result"], "denied")
+
+    def test_resume_keeps_receipt_on_the_correct_turn_and_cancelled_followup(self):
+        previous = [
+            {"id": "one", "role": "user", "text": "same"},
+            {"id": "two", "role": "assistant", "text": "first answer", "status": "stopped",
+             "end_cause": "clarification"},
+            {"id": "three", "role": "user", "text": "same", "status": "received"},
+            {"id": "four", "role": "system", "text": "cancelled question", "followup_status": "cancelled"},
+            {"id": "five", "role": "assistant", "text": "next answer"},
+        ]
+        restored = restore_messages([
+            {"role": "user", "content": "same"},
+            {"role": "assistant", "content": "first answer", "stopReason": "aborted"},
+            {"role": "user", "content": "same"},
+            {"role": "assistant", "content": "next answer"},
+        ], lambda text: text)
+        history = keep_message_statuses(previous, restored)
+        self.assertEqual([row["text"] for row in history], [row["text"] for row in previous])
+        self.assertNotIn("status", history[0])
+        self.assertEqual(history[1]["end_cause"], "clarification")
+        self.assertEqual(history[2]["status"], "received")
+        self.assertEqual(history[3]["followup_status"], "cancelled")
 
     def test_existing_transcript_and_missing_start_remain_supported(self):
         messages = [{"role": "tool", "text": "write\n{}", "result": "old result"}]

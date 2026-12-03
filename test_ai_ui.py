@@ -603,7 +603,10 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(command.call_args.args[0]['message'], 'А вот ещё условие')
                 self.assertEqual([row['text'] for row in tab.current['messages']], ['Первая задача', 'А вот ещё условие'])
                 self.assertIs(tab.output.rows[request_id], queued)
-                self.assertEqual(queued.header.text(), 'Вы')
+                self.assertIn("Отправляется", queued.header.text())
+                tab._event({"type": "response", "command": "prompt", "id": command.call_args.args[0]["id"],
+                            "success": True})
+                self.assertIn("Агент получил", queued.header.text())
                 self.assertEqual(tab.input.toPlainText(), 'Новый черновик')
             finally:
                 tab.shutdown()
@@ -661,9 +664,8 @@ class AITabTests(unittest.TestCase):
                 self.assertIn(request_id, tab.output.rows)
                 self.assertIn('После инструмента', tab.output.rows[request_id].header.text())
                 tab._event({'type': 'response', 'command': 'steer', 'success': False, 'id': request_id})
-                self.assertNotIn(request_id, tab.output.rows)
-                self.assertEqual([row['text'] for row in tab.current['messages'] if row['role'] != 'tool'],
-                                 ['Первая задача', 'Дополнение не доставлено: А вот ещё условие'])
+                self.assertIn("Не доставлено", tab.output.rows[request_id].header.text())
+                self.assertEqual(tab.output.rows[request_id].body.toPlainText(), "А вот ещё условие")
             finally:
                 tab.shutdown()
                 tab.close()
@@ -739,6 +741,8 @@ class AITabTests(unittest.TestCase):
                 tab.rpc.ready = True
                 tab.rpc._set_busy(True)
                 self.assertFalse(tab.clarify_btn.isEnabled())
+                tab._event({"type": "message_update", "assistantMessageEvent": {
+                    "type": "text_delta", "delta": "Сохранённая часть ответа"}})
                 tab.input.setPlainText('Сообщение на потом')
                 tab.queue_btn.click()
                 with patch.object(tab.rpc, 'command') as command:
@@ -748,7 +752,11 @@ class AITabTests(unittest.TestCase):
                 command.assert_called_once_with({'type': 'abort'})
                 self.assertEqual(tab.current['outcome'], 'stopped')
                 self.assertFalse(tab._run().followups)
-                self.assertEqual(tab.current['messages'][-1]['text'], 'Дополнение не доставлено: Сообщение на потом')
+                partial, cancelled = tab.current["messages"][-2:]
+                self.assertIn("Остановлен пользователем", tab.output.rows[partial["id"]].header.text())
+                self.assertIn("Отменено", tab.output.rows[cancelled["id"]].header.text())
+                self.assertEqual(partial["text"], "Сохранённая часть ответа")
+                self.assertEqual(cancelled["text"], "Сообщение на потом")
             finally:
                 tab.shutdown()
                 tab.close()

@@ -20,7 +20,7 @@ from ..core.ai import (AIStore, JsonLines, KeyVault, PiProcess, PROVIDERS, THINK
                        application_folder, auth_helper_path, prepare_environment, runtime_command,
                        rpc_command, process_environment)
 from ..core.history import base_dir
-from ..core.ai_timeline import Timeline, message_text, restore_messages
+from ..core.ai_timeline import Timeline, keep_message_statuses, message_text, restore_messages
 from ..core.ai_plugins import PLUGINS, disabled_plugins, disabled_tools
 from ..core.ai_catalog import APIModelCatalog
 from ..core.ai_text import DEFAULT_CONTEXT_ANSWERS, TextCompletion, chat_endpoint, context_messages
@@ -1826,7 +1826,7 @@ class AITab(QWidget):
     def _recover_followup(self, request_id, action):
         chat = self.current
         entry = chat["outbox"].get(request_id) if chat else None
-        if not entry or entry["status"] not in ("restored", "unknown"):
+        if not entry or entry["status"] not in ("restored", "unknown", "rejected"):
             return
         if action == "send":
             if self._task_busy() or self._pending or not self.send_btn.isEnabled():
@@ -1955,10 +1955,10 @@ class AITab(QWidget):
     def _finish_plain_text(self, outcome, error=""):
         if self._closed:
             return
-        self.timeline.finish(outcome)
+        guidance = self._error_guidance(error) if error else ""
+        self.timeline.finish(outcome, cause="user" if outcome == "stopped" else "", detail=guidance)
         self.current.update(running=False, interrupted=False, outcome=outcome)
-        if error:
-            guidance = self._error_guidance(error)
+        if guidance:
             self.current["last_error"] = guidance
             self.current["messages"].append({"role": "system", "text": guidance})
             if self._visible_run():
@@ -2049,6 +2049,7 @@ class AITab(QWidget):
         message_id = request["link_id"] + ":in" if request else followup_id
         self.current["messages"].append({"role": "user", "text": self.rpc.redact(text) if followup_id else text,
                                          **({"id": message_id} if message_id else {}),
+                                         **({"status": "sending"} if followup_id else {}),
                                          **({"images": list(attachments), "attachment_message": True} if attachments else {}),
                                          **({"image_message": True} if image else {})})
         self.timeline = Timeline(self.current["messages"], self.rpc.redact)
@@ -2589,8 +2590,12 @@ class AITab(QWidget):
         outbox = self.current["outbox"]
         if delivered:
             outbox.pop(request_id)
+            for row in reversed(self.current["messages"]):
+                if row.get("id") == request_id:
+                    row["status"] = "received"
+                    break
         else:
-            outbox[request_id] = {"text": outbox[request_id]["text"], "status": "restored"}
+            outbox[request_id] = {"text": outbox[request_id]["text"], "status": "rejected"}
             self.current["messages"][:] = [row for row in self.current["messages"] if row.get("id") != request_id]
         self._save()
         self._render()
@@ -2608,17 +2613,18 @@ class AITab(QWidget):
             return []
         for request_id, _text in pending:
             run.chat["outbox"].pop(request_id, None)
-        return [text for _request_id, text in pending]
+        return pending
 
-    def _steering_not_delivered(self, pending):
+    def _record_followup_status(self, pending, status):
         if not pending:
             return
-        self.current["messages"].extend({"role": "system", "text": "Дополнение не доставлено: " + self.rpc.redact(text)}
-                                        for text in pending)
-        self._save()
-        self._render()
+        self.current["messages"].extend({"id": request_id, "role": "system", "text": self.rpc.redact(text),
+                                         "followup_status": status} for request_id, text in pending)
+        if not self._closed:
+            self._save()
+            self._render()
 
-    def _clarification_rejected(self, text):
+    def _clarification_rejected(self, request_id, text):
         run = self._run()
         visible = self._visible_run()
         draft = self.input.toPlainText() if visible else run.draft
@@ -2626,7 +2632,7 @@ class AITab(QWidget):
             run.draft = self.current["draft"] = text
             if visible:
                 self.input.setPlainText(text)
-        self._steering_not_delivered([text])
+        self._record_followup_status([(request_id, text)], "undelivered")
 
         if not self.rpc.busy:
             self._complete_agent_turn()
@@ -2696,7 +2702,7 @@ class AITab(QWidget):
     def _error(self, text):
         if self._closed:
             return
-        self._steering_not_delivered(self._take_followups(recover=not self._stopped))
+        self._record_followup_status(self._take_followups(recover=not self._stopped), "cancelled")
         self._cancel_agent_requests()
         self._cancel_image_catalogs()
         batches = self._run().image_tool_requests
@@ -2720,7 +2726,8 @@ class AITab(QWidget):
         if self.current:
             self.current["last_error"] = self._task_error
         if self.current and self.current.get("running"):
-            self.timeline.finish("interrupted")
+            self.timeline.finish("stopped" if self._stopped else "interrupted",
+                                 cause="user" if self._stopped else "", detail=self._task_error)
             self.current["running"] = False
             self.current["interrupted"] = True
             self.current["outcome"] = "failed"
@@ -2785,12 +2792,12 @@ class AITab(QWidget):
             if not event.get("success"):
                 run.redirect = None
                 self.current["outbox"].pop(request_id, None)
-                self._clarification_rejected(text)
+                self._clarification_rejected(request_id, text)
             elif self._stopped:
                 self._finish_text_run("stopped")
             else:
                 run.redirect = None
-                self.timeline.finish("stopped")
+                self.timeline.finish("stopped", cause="clarification")
                 self._start_followup(request_id, text)
             return
         if kind == "response" and event.get("command") == "prompt" and event.get("id"):
@@ -2805,7 +2812,7 @@ class AITab(QWidget):
                 text = run.steering.pop(request_id, None)
                 if text is not None:
                     self.current["outbox"].pop(request_id, None)
-                    self._steering_not_delivered([text])
+                    self._record_followup_status([(request_id, text)], "undelivered")
             return
         if kind == "message_start" and event.get("message", {}).get("role") == "user":
             text = message_text(event["message"])
@@ -2814,7 +2821,8 @@ class AITab(QWidget):
             if request_id:
                 pending.pop(request_id)
                 self.current["outbox"].pop(request_id, None)
-                self.current["messages"].append({"id": request_id, "role": "user", "text": self.rpc.redact(text)})
+                self.current["messages"].append({"id": request_id, "role": "user", "text": self.rpc.redact(text),
+                                                 "status": "received"})
                 self._save()
                 self._render()
         if kind == "extension_ui_request" and event.get("method") == "input" and event.get("title") in ("lanmessenger.ask_agent", "lanmessenger.list_agent_models"):
@@ -2887,6 +2895,9 @@ class AITab(QWidget):
                     archived.append({"role": "system", "context_boundary": True,
                                      "text": "Сессия Pi пуста или потеряна. Переписка выше сохранена; агент начинает новый контекст."})
                 self.current["archived_messages"] = archived
+            if restored:
+                cached = [message for message in messages if message.get("id") not in archived_ids]
+                restored = keep_message_statuses(cached, restored)
             self.current["messages"] = list(archived) + restored
             self.timeline = Timeline(self.current["messages"], self.rpc.redact)
             self._save()
@@ -2942,14 +2953,14 @@ class AITab(QWidget):
 
     def _finish_text_run(self, outcome):
         if outcome == "completed":
-            pending = list(self._run().steering.values())
+            pending = list(self._run().steering.items())
             for request_id in self._run().steering:
                 self.current["outbox"].pop(request_id, None)
             self._run().steering.clear()
         else:
             pending = self._take_followups(recover=outcome == "failed")
-        self._steering_not_delivered(pending)
-        self.timeline.finish(outcome)
+        self._record_followup_status(pending, "cancelled" if outcome == "stopped" else "undelivered")
+        self.timeline.finish(outcome, cause="user" if outcome == "stopped" else "", detail=self._task_error)
         self.current.update(running=False, interrupted=outcome == "failed", outcome=outcome)
         self._mark_chat_result(self.current, outcome)
         if outcome == "failed":
@@ -2967,6 +2978,7 @@ class AITab(QWidget):
         self._update_chat_item(self.current)
         self._controls(False)
         self._save()
+        self._render()
         self._finish_agent_request(outcome)
 
     def _cancel_agent_requests(self):
@@ -3269,7 +3281,7 @@ class AITab(QWidget):
             pending.append((*run.redirect, "redirecting"))
         pending.extend((request_id, text, "queued") for request_id, text in run.followups.items())
         pending.extend((request_id, entry["text"], entry["status"]) for request_id, entry in chat["outbox"].items()
-                       if entry["status"] in ("restored", "unknown"))
+                       if entry["status"] in ("restored", "unknown", "rejected"))
         chat_id = chat["id"]
         titles = {entry["id"]: entry["title"] for entry in self.store.chats}
         linked = {}
@@ -3572,11 +3584,10 @@ class AITab(QWidget):
             run.pending_followup = None
             if run.chat and run.stopped:
                 pending = self._dispatch_run(run, self._take_followups)
-                run.chat["messages"].extend({"role": "system", "text": "Дополнение не доставлено: " + run.rpc.redact(text)}
-                                            for text in pending)
+                self._dispatch_run(run, self._record_followup_status, pending, "cancelled")
             if run.chat and run.chat.get("running"):
                 if run.timeline:
-                    run.timeline.finish("interrupted")
+                    run.timeline.finish("interrupted", cause="exit")
                 run.chat["running"] = False
                 run.chat["interrupted"] = True
             run.rpc.shutdown()

@@ -232,7 +232,7 @@ class TranscriptRow(QFrame):
 
     def _show_followup_actions(self, message):
         status = message.get("status")
-        if status not in ("restored", "unknown"):
+        if status not in ("restored", "unknown", "rejected"):
             if self._followup_actions:
                 self._followup_actions.hide()
             return
@@ -278,16 +278,30 @@ class TranscriptRow(QFrame):
                 "queued": ("В очереди", "Агент получит сообщение после завершения текущей задачи"),
                 "steering": ("После инструмента", "Агент получит уточнение после текущего действия"),
                 "redirecting": ("Уточнение", "Текущий ответ прерывается, чтобы применить уточнение"),
+                "sending": ("Отправляется", "Ожидает подтверждения Pi"),
+                "received": ("Агент получил", "Pi подтвердил получение сообщения"),
                 "restored": ("Ожидало отправки", "Отправьте сообщение вручную"),
                 "unknown": ("Доставка неизвестна", "При повторе агент может получить этот запрос ещё раз"),
+                "rejected": ("Не доставлено", "Можно отправить сообщение вручную"),
             }.get(status, ("", ""))
             self.header.setText(f"Вы · {label}" if label else "Вы")
             self.header.setToolTip(tip)
             self._show_followup_actions(message)
         elif self.role == "assistant":
             name = "Модель" if message.get("text_chat") else "Агент"
-            interrupted = message.get("status") in ("stopped", "failed", "interrupted") if message.get("text_chat") else message.get("status") == "stopped"
-            self.header.setText(f"{name} · Ответ прерван" if interrupted else name)
+            label = {
+                "clarification": "Прерван уточнением",
+                "user": "Остановлен пользователем",
+                "exit": "Прерван при выходе",
+                "restart": "Прерван при перезапуске",
+            }.get(message.get("end_cause")) or {
+                "stopped": "Ответ прерван", "failed": "Ошибка ответа", "interrupted": "Ответ прерван",
+            }.get(message.get("status"))
+            self.header.setText(f"{name} · {label}" if label else name)
+            self.header.setToolTip(message.get("end_detail", ""))
+        elif self.role == "system":
+            label = {"undelivered": "Не доставлено", "cancelled": "Отменено"}.get(message.get("followup_status"))
+            self.header.setText(f"Дополнение · {label}" if label else "Состояние")
         if message.get("text_chat") and self.role in ("user", "assistant"):
             in_context = message.get("in_context", False)
             if self.property("inContext") != in_context:
@@ -298,7 +312,9 @@ class TranscriptRow(QFrame):
                 self.setStyleSheet(f"TranscriptRow {{ background: {background}; border: 1px solid {border}; border-radius: 6px; }}")
             if message.get("context_start"):
                 self.header.setText(self.header.text() + " · Начало контекста")
-            self.header.setToolTip("Входит в контекст следующего запроса" if in_context else "")
+            if in_context:
+                details = (self.header.toolTip(), "Входит в контекст следующего запроса")
+                self.header.setToolTip("\n".join(detail for detail in details if detail))
         if self.expandable:
             status = message.get("status", "completed")
             if self.role == "thinking":
@@ -426,16 +442,22 @@ class AITranscript(QScrollArea):
         for index, message in enumerate(visible):
             key = message["id"]
             row = self.rows.get(key)
-            if row is None:
+            rebuild = row is None or row.role != message.get("role", "system")
+            if rebuild:
+                if row is not None:
+                    self.layout.removeWidget(row)
+                    row.hide()
+                    row.deleteLater()
                 row = TranscriptRow(message, self.folder, image_root=self.image_root)
                 row.expansion_changed.connect(self._expanding)
                 row.open_chat.connect(self.open_chat.emit)
                 row.open_agent_message.connect(self.open_agent_message.emit)
                 row.followup_action.connect(self.followup_action.emit)
                 self.rows[key] = row
+                changed = True
             else:
                 changed = row.update_message(message) or changed
-            if order != self._order:
+            if rebuild or order != self._order:
                 self.layout.insertWidget(index + 1, row)
         self._order = order
         if changed and scroll_to_end and not welcome_visible:

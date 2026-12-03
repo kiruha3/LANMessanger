@@ -357,7 +357,7 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual([row["text"] for row in reopened.current["messages"] if row["role"] == "user"],
                                  ["Первая задача", "Уточнение к текущей задаче", "Это после задачи"])
                 self.assertEqual(reopened.current["messages"][1]["text"], "Файл создан локальным агентом.")
-                self.assertEqual(reopened.output.rows[reopened.current["messages"][1]["id"]].header.text(), "Агент · Ответ прерван")
+                self.assertEqual(reopened.output.rows[reopened.current["messages"][1]["id"]].header.text(), "Агент · Прерван уточнением")
             finally:
                 reopened.shutdown()
                 reopened.close()

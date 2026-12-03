@@ -133,11 +133,15 @@ class AIStore:
                             or not all(isinstance(chat.get(field), str) and chat[field] for field in ("id", "title", "folder", "session"))
                             or not isinstance(chat.get("archived_messages", []), list)):
                         raise ValueError("Invalid chat")
-                    if chat.get("running"):
+                    was_running = bool(chat.get("running"))
+                    if was_running:
                         chat["interrupted"] = True
                         chat["running"] = False
                     self.restore_outbox(chat)
                     for message in chat["messages"]:
+                        if (was_running and isinstance(message, dict) and message.get("role") in ("assistant", "thinking", "tool")
+                                and message.get("status") in ("queued", "running")):
+                            message.update(status="interrupted", end_cause="restart")
                         if (isinstance(message, dict) and message.get("role") == "image_activity"
                                 and message.get("status") in ("submitting", "queued", "processing")):
                             message["status"] = "interrupted"
@@ -238,7 +242,9 @@ class AIStore:
                 if not isinstance(entry, dict) or not isinstance(entry.get("text"), str) or not entry["text"].strip():
                     continue
                 status = entry.get("status")
-                if status in ("queued", "redirecting", "restored"):
+                if status == "rejected":
+                    restored[request_id] = {"text": entry["text"], "status": "rejected"}
+                elif status in ("queued", "redirecting", "restored"):
                     restored[request_id] = {"text": entry["text"], "status": "restored"}
                 elif status in ("steering", "sending", "unknown"):
                     restored[request_id] = {"text": entry["text"], "status": "unknown"}
