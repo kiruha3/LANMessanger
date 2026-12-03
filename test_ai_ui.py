@@ -668,6 +668,69 @@ class AITabTests(unittest.TestCase):
                 tab.shutdown()
                 tab.close()
 
+    def test_rejected_clarification_restores_text_while_the_original_task_continues(self):
+        from test_ai import FAKE
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root, "fake.py")
+            script.write_text(FAKE.replace(
+                '    elif kind == "abort":\n',
+                '    elif kind == "abort" and "id" in cmd:\n'
+                '        emit({"type":"response", "command":kind, "id":cmd["id"], "success":False})\n'
+                '    elif kind == "abort":\n',
+            ), encoding="utf-8")
+            tab = AITab(data_dir=str(Path(root, "data")), work_dir=root)
+            try:
+                tab.show()
+                tab.rpc.start(sys.executable, [str(script)], root, {})
+                wait_for(lambda: tab.rpc.ready)
+                tab.input.setPlainText("wait")
+                QTest.mouseClick(tab.send_btn, Qt.MouseButton.LeftButton)
+                wait_for(lambda: tab.clarify_btn.isEnabled() and "Привет" in tab.output.toPlainText())
+
+                tab.input.setPlainText("Проверь только Windows")
+                QTest.mouseClick(tab.clarify_btn, Qt.MouseButton.LeftButton)
+                wait_for(lambda: "Проверь только Windows" in tab.output.toPlainText()
+                         and not tab._run().redirect)
+                self.assertTrue(tab.rpc.busy)
+                self.assertTrue(tab.current["running"])
+                self.assertIn("Уточнение не доставлено", tab.status.text())
+                self.assertEqual(tab.input.toPlainText(), "Проверь только Windows")
+                self.assertTrue(tab.clarify_btn.isEnabled())
+                self.assertIn("Привет", tab.output.toPlainText())
+
+                QTest.mouseClick(tab.queue_btn, Qt.MouseButton.LeftButton)
+                self.assertEqual(list(tab._run().followups.values()), ["Проверь только Windows"])
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_late_clarification_rejection_preserves_the_queue_and_new_draft(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab._begin_task("Первая задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab._event({"type": "agent_start"})
+                tab.input.setPlainText("Следующая задача")
+                tab.queue_btn.click()
+                tab.input.setPlainText("Проверь только Windows")
+                with patch.object(tab.rpc, "command") as command:
+                    tab.clarify_btn.click()
+                    request_id = command.call_args.args[0]["id"]
+                    tab.input.setPlainText("Новый черновик")
+                    tab.rpc._set_busy(False)
+                    tab._event({"type": "agent_end"})
+                    tab._event({"type": "response", "command": "abort", "id": request_id, "success": False})
+
+                self.assertEqual(tab.input.toPlainText(), "Новый черновик")
+                self.assertIn("Проверь только Windows", tab.output.toPlainText())
+                self.assertEqual([row["text"] for row in tab.current["messages"] if row["role"] == "user"],
+                                 ["Первая задача", "Следующая задача"])
+            finally:
+                tab.shutdown()
+                tab.close()
+
     def test_manual_stop_never_automatically_sends_waiting_messages(self):
         with tempfile.TemporaryDirectory() as root:
             tab = AITab(data_dir=root, work_dir=root)

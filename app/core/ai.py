@@ -518,6 +518,8 @@ class PiProcess(QObject):
                     self._abort_request = None
                     self._stopping = False
                     self._deadline.stop()
+                    self.received.emit(record)
+                    continue
                 if not record.get("success", False):
                     self._deadline.stop()
                     self._set_busy(False)

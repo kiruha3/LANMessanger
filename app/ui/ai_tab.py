@@ -2519,6 +2519,29 @@ class AITab(QWidget):
         self._save()
         self._render()
 
+    def _clarification_rejected(self, text):
+        run = self._run()
+        visible = self._visible_run()
+        draft = self.input.toPlainText() if visible else run.draft
+        if not draft:
+            run.draft = text
+            if visible:
+                self.input.setPlainText(text)
+        self._steering_not_delivered([text])
+
+        if not self.rpc.busy:
+            self._complete_agent_turn()
+        elif self._stopped:
+            self.rpc.abort()
+            self._set_activity("Останавливает задачу…", True)
+        else:
+            self._set_activity("Агент продолжает работу…", True)
+            self._controls(True)
+
+        if visible:
+            self.status.setText("Уточнение не доставлено.")
+            self.status.show()
+
     def _stop(self):
         if self._is_plain_chat():
             run = self._run()
@@ -2654,13 +2677,16 @@ class AITab(QWidget):
             if run.agent_active:
                 self._controls(True)
         if kind == "response" and event.get("command") == "abort" and run.redirect and event.get("id") == run.redirect[0]:
-            if event.get("success"):
-                if self._stopped:
-                    self._finish_text_run("stopped")
-                else:
-                    request_id, text = run.redirect
-                    run.redirect = None
-                    self._start_followup(request_id, text)
+            request_id, text = run.redirect
+            if not event.get("success"):
+                run.redirect = None
+                self._clarification_rejected(text)
+            elif self._stopped:
+                self._finish_text_run("stopped")
+            else:
+                run.redirect = None
+                self.timeline.finish("stopped")
+                self._start_followup(request_id, text)
             return
         if kind == "response" and event.get("command") == "steer":
             if not event.get("success"):
@@ -2774,14 +2800,9 @@ class AITab(QWidget):
             # this also keeps completion handling non-blocking.
             QTimer.singleShot(0, lambda run=run: self._refresh_context_usage(run))
             if run.redirect:
-                self.timeline.finish("stopped")
                 self._save()
             else:
-                outcome = "stopped" if self._stopped else "failed" if self._task_error else "completed"
-                self._finish_text_run(outcome)
-                if outcome == "completed" and run.followups:
-                    request_id = next(iter(run.followups))
-                    self._start_followup(request_id, run.followups.pop(request_id))
+                self._complete_agent_turn()
         elif kind == "extension_ui_request":
             # Discovered extensions are disabled. Never leave an explicit extension dialog hanging.
             method = event.get("method")
@@ -2792,6 +2813,14 @@ class AITab(QWidget):
                 self._render_timer.start(50)
             if not self._save_timer.isActive():
                 self._save_timer.start(300)
+
+    def _complete_agent_turn(self):
+        outcome = "stopped" if self._stopped else "failed" if self._task_error else "completed"
+        self._finish_text_run(outcome)
+        followups = self._run().followups
+        if outcome == "completed" and followups:
+            request_id = next(iter(followups))
+            self._start_followup(request_id, followups.pop(request_id))
 
     def _finish_text_run(self, outcome):
         if outcome == "completed":
