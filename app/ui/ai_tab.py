@@ -210,7 +210,8 @@ class AITab(QWidget):
                               timeline=None, pending=None, stopped=False, error="", activity=("", False),
                               config={}, key="", profile_id="", image_tool_requests={}, image_catalog_requests={},
                               image_status_requests={}, agent_requests={}, agent_parent_request=None, agent_depth=0,
-                              draft="", disabled_tools=(), steering={}, followups={}, redirect=None,
+                               draft=chat.get("draft", "") if chat else "", disabled_tools=(), steering={},
+                               followups={}, redirect=None, pending_followup=None,
                               using_tools=False, agent_active=False, context_usage=None, text_api=None, text_reply=None)
         run.attachments = []
         run.sent_images = []
@@ -343,6 +344,9 @@ class AITab(QWidget):
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.timeout.connect(self._save)
+        self._draft_save_timer = QTimer(self)
+        self._draft_save_timer.setSingleShot(True)
+        self._draft_save_timer.timeout.connect(self._save)
         self._connection_save_timer = QTimer(self)
         self._connection_save_timer.setSingleShot(True)
         self._connection_save_timer.timeout.connect(self._persist_connection)
@@ -512,6 +516,7 @@ class AITab(QWidget):
         self.input.setPlaceholderText("Задача для агента. Enter — отправить, Shift+Enter — новая строка")
         self.input.setStyleSheet("QPlainTextEdit { background: transparent; border: none; padding: 0; }")
         self.input.submitted.connect(self._send)
+        self.input.textChanged.connect(self._remember_draft)
         self.input.image_received.connect(self._attach_image)
         self.input.files_received.connect(self._attach_files)
         self.send_btn = QPushButton()
@@ -723,6 +728,7 @@ class AITab(QWidget):
         splitter.setSizes([170, 650, 240])
         self.output.open_chat.connect(self._open_ai_chat)
         self.output.open_agent_message.connect(self._open_agent_message, Qt.ConnectionType.QueuedConnection)
+        self.output.followup_action.connect(self._recover_followup, Qt.ConnectionType.QueuedConnection)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(splitter)
@@ -1485,8 +1491,6 @@ class AITab(QWidget):
         self._save_timer.stop()
         self._render_timer.stop()
         if self.current:
-            draft = self.input.toPlainText()
-            self._selected_run.draft = "" if self._pending == draft else draft
             self._persist_connection()
         self.current = self.store.chats[index]
         if self.current["id"] not in self._runs:
@@ -1782,12 +1786,65 @@ class AITab(QWidget):
         if folder:
             self.runtime.setText(folder)
 
+    def _remember_draft(self):
+        run = self._selected_run
+        if self._closed or not run.chat:
+            return
+        run.draft = self.input.toPlainText()
+        if run.draft != run.chat.get("draft", ""):
+            run.chat["draft"] = run.draft
+            self._draft_save_timer.start(180)
+
     def _save(self):
         if self.store:
             try:
                 self.store.save()
             except OSError as exc:
                 self.status.setText(f"Не удалось сохранить историю ИИ: {exc}")
+                self.status.show()
+            else:
+                return True
+        return False
+
+    def _write_outbox(self, request_id, entry, clear_draft=False):
+        chat = self.current
+        outbox = chat["outbox"]
+        previous = dict(outbox)
+        draft = chat["draft"]
+        if entry is None:
+            outbox.pop(request_id, None)
+        else:
+            outbox[request_id] = entry
+        if clear_draft:
+            chat["draft"] = ""
+        if self._save():
+            return True
+        chat["outbox"] = previous
+        chat["draft"] = draft
+        return False
+
+    def _recover_followup(self, request_id, action):
+        chat = self.current
+        entry = chat["outbox"].get(request_id) if chat else None
+        if not entry or entry["status"] not in ("restored", "unknown"):
+            return
+        if action == "send":
+            if self._task_busy() or self._pending or not self.send_btn.isEnabled():
+                self.status.setText("Дождитесь завершения текущей задачи, чтобы отправить сохранённое сообщение.")
+                self.status.show()
+                return
+            self._send_task(entry["text"], request_id)
+            return
+        if action == "edit":
+            text, accepted = QInputDialog.getMultiLineText(
+                self, "Изменить сообщение", "Сообщение", entry["text"])
+            if not accepted or not text.strip() or self.current is not chat or chat["outbox"].get(request_id) != entry:
+                return
+            entry = {**entry, "text": text.strip()}
+        else:
+            entry = None
+        if self._write_outbox(request_id, entry):
+            self._render()
 
     def _save_connection(self):
         self._connection_save_timer.stop()
@@ -1815,21 +1872,30 @@ class AITab(QWidget):
         text = self.input.toPlainText().strip()
         if self._can_followup():
             if self.send_btn.isEnabled() and self._followup_text_ready(text):
-                self._run().followups[str(uuid.uuid4())] = text
-                self._followup_added()
+                request_id = str(uuid.uuid4())
+                if self._write_outbox(request_id, {"text": text, "status": "queued"}, clear_draft=True):
+                    self._run().followups[request_id] = text
+                    self._followup_added()
             return
         if (not text and not self._run().attachments) or not self.store or not self.current or self._task_busy() or self._pending or not self.send_btn.isEnabled():
             return
         text = text or "Опиши прикреплённые изображения."
+        self._send_task(text)
+
+    def _send_task(self, text, recovered_id=None):
         try:
             config = self._save_connection()
+            if recovered_id and config["provider"] in IMAGE_PROVIDERS:
+                self.status.setText("Для сохранённого сообщения выберите текстовую модель.")
+                self.status.show()
+                return
             self._run().config = dict(self.store.config)
             self._run().key = self.key.text().strip()
             self._run().profile_id = self.store.active_profile
             if self._is_plain_chat():
                 self._send_plain_text(text)
                 return
-            self._run().sent_images = list(self._run().attachments)
+            self._run().sent_images = [] if recovered_id else list(self._run().attachments)
             self._run().prompt_images = [image_content(path) for path in self._run().sent_images]
             image_connections = self._image_connections()
             previous_connections = getattr(self._run(), "image_connections", None)
@@ -1842,7 +1908,7 @@ class AITab(QWidget):
                 self._send_image(text, config)
                 return
             self._run().agent_depth = 0
-            self._start_text_run(text)
+            self._start_text_run(text, recovered_id)
         except (OSError, ValueError, RuntimeError) as exc:
             issue = self._check_runtime() if self.provider.currentData() not in IMAGE_PROVIDERS and not self.rpc.ready else ""
             if issue:
@@ -1906,7 +1972,7 @@ class AITab(QWidget):
         self._save()
         self._render()
 
-    def _start_text_run(self, text):
+    def _start_text_run(self, text, recovered_id=None):
         run = self._run()
         config = run.config
         excluded = disabled_tools(self.current)
@@ -1916,7 +1982,10 @@ class AITab(QWidget):
         if run.timeline is None:
             run.timeline = Timeline(self.current["messages"], self.rpc.redact)
         if self.rpc.ready:
-            self._submit(text)
+            if recovered_id:
+                self._start_followup(recovered_id, text)
+            else:
+                self._submit(text)
             return
         program, args, _module = rpc_command(config["runtime"])
         if not config["model"]:
@@ -1939,6 +2008,7 @@ class AITab(QWidget):
         if instruction:
             args += ['--append-system-prompt', instruction]
         self._pending = text
+        run.pending_followup = recovered_id
         if self._visible_run():
             self.status.setText("Запуск локального агента…")
             self.status.hide()
@@ -1992,13 +2062,15 @@ class AITab(QWidget):
         self.current["provider"] = self._run().config.get("provider", self.provider.currentData())
         self.current["profile_id"] = self._run().profile_id or self.store.active_profile
         self.current["model"] = self._run().config.get("model", self.model.currentText())
+        run = self._run()
+        clear_draft = not followup_id and run.draft.strip() == text
+        if clear_draft:
+            run.draft = self.current["draft"] = ""
         self._update_chat_item(self.current)
         self._fill_chats()
         self._save()
-        if not followup_id:
-            if self._visible_run() and self.input.toPlainText().strip() == text:
-                self.input.clear()
-            self._run().draft = ""
+        if clear_draft and self._visible_run() and self.input.toPlainText().strip() == text:
+            self.input.clear()
         self._run().attachments = [path for path in self._run().attachments if path not in attachments]
         if self._visible_run():
             self._render_attachments()
@@ -2473,8 +2545,12 @@ class AITab(QWidget):
             return
         run = self._run()
         request_id = str(uuid.uuid4())
+        steer = bool(run.using_tools or run.steering)
+        status = "steering" if steer else "redirecting"
+        if not self._write_outbox(request_id, {"text": text, "status": status}, clear_draft=True):
+            return
         try:
-            if run.using_tools or run.steering:
+            if steer:
                 self.rpc.steer(request_id, text)
                 run.steering[request_id] = text
             else:
@@ -2483,6 +2559,8 @@ class AITab(QWidget):
                 self._controls(True)
                 self._set_activity("Прерывает ответ для уточнения…", True)
         except RuntimeError as exc:
+            self.current["draft"] = run.draft
+            self._write_outbox(request_id, None)
             self.status.setText(str(exc))
             self.status.show()
             return
@@ -2491,25 +2569,46 @@ class AITab(QWidget):
     def _followup_added(self):
         self.input.clear()
         self.input.setFocus()
-        self._run().draft = ""
         self._render()
 
     def _start_followup(self, request_id, text):
+        attempt = str(uuid.uuid4())
+        if not self._write_outbox(request_id, {"text": text, "status": "sending", "attempt": attempt}):
+            self._controls(self._task_busy())
+            self._set_activity("", False)
+            return
+        self._run().followups.pop(request_id, None)
         self._begin_task(text, followup_id=request_id)
         try:
-            self.rpc.send_prompt(text)
+            self.rpc.send_prompt(text, request_id=attempt)
         except RuntimeError as exc:
+            self._resolve_followup(request_id, delivered=False)
             self._error(str(exc))
 
-    def _take_followups(self):
+    def _resolve_followup(self, request_id, delivered):
+        outbox = self.current["outbox"]
+        if delivered:
+            outbox.pop(request_id)
+        else:
+            outbox[request_id] = {"text": outbox[request_id]["text"], "status": "restored"}
+            self.current["messages"][:] = [row for row in self.current["messages"] if row.get("id") != request_id]
+        self._save()
+        self._render()
+
+    def _take_followups(self, recover=False):
         run = self._run()
-        pending = list(run.steering.values()) + list(run.followups.values())
+        pending = list(run.steering.items()) + list(run.followups.items())
         if run.redirect:
-            pending.insert(0, run.redirect[1])
+            pending.insert(0, run.redirect)
         run.steering.clear()
         run.followups.clear()
         run.redirect = None
-        return pending
+        if recover and run.chat:
+            AIStore.restore_outbox(run.chat)
+            return []
+        for request_id, _text in pending:
+            run.chat["outbox"].pop(request_id, None)
+        return [text for _request_id, text in pending]
 
     def _steering_not_delivered(self, pending):
         if not pending:
@@ -2524,7 +2623,7 @@ class AITab(QWidget):
         visible = self._visible_run()
         draft = self.input.toPlainText() if visible else run.draft
         if not draft:
-            run.draft = text
+            run.draft = self.current["draft"] = text
             if visible:
                 self.input.setPlainText(text)
         self._steering_not_delivered([text])
@@ -2579,6 +2678,7 @@ class AITab(QWidget):
             return
         if self._pending:
             self._pending = None
+            self._run().pending_followup = None
             self.rpc.shutdown()
             self._controls(False)
             self.status.setText("Запуск отменён; запрос не отправлен.")
@@ -2596,7 +2696,7 @@ class AITab(QWidget):
     def _error(self, text):
         if self._closed:
             return
-        self._steering_not_delivered(self._take_followups())
+        self._steering_not_delivered(self._take_followups(recover=not self._stopped))
         self._cancel_agent_requests()
         self._cancel_image_catalogs()
         batches = self._run().image_tool_requests
@@ -2610,9 +2710,11 @@ class AITab(QWidget):
                     self._dispatch_run(child, self._update_image_activity, "interrupted")
                     child.activity = ("", False)
                     self._update_chat_item(child.chat)
-        if self._pending and not self._run().draft:
-            self._run().draft = self._pending
+        run = self._run()
+        if self._pending and not run.pending_followup and not run.draft:
+            run.draft = self.current["draft"] = self._pending
         self._pending = None
+        run.pending_followup = None
         self._task_error = self._error_guidance(text)
         self._set_activity("", False)
         if self.current:
@@ -2665,6 +2767,8 @@ class AITab(QWidget):
         return f"{prefix}{tip}\nПричина: {text}"
 
     def _event(self, event):
+        if self._closed:
+            return
         kind = event.get("type")
         if kind == "extension_ui_request" and event.get("method") == "input" and event.get("title") == "lanmessenger.rename_chat":
             self._rename_chat_request(event)
@@ -2680,6 +2784,7 @@ class AITab(QWidget):
             request_id, text = run.redirect
             if not event.get("success"):
                 run.redirect = None
+                self.current["outbox"].pop(request_id, None)
                 self._clarification_rejected(text)
             elif self._stopped:
                 self._finish_text_run("stopped")
@@ -2688,10 +2793,18 @@ class AITab(QWidget):
                 self.timeline.finish("stopped")
                 self._start_followup(request_id, text)
             return
+        if kind == "response" and event.get("command") == "prompt" and event.get("id"):
+            attempt = event["id"]
+            request_id = next((key for key, entry in self.current["outbox"].items()
+                               if entry["status"] == "sending" and entry.get("attempt") == attempt), None)
+            if request_id:
+                self._resolve_followup(request_id, delivered=event.get("success", False))
         if kind == "response" and event.get("command") == "steer":
             if not event.get("success"):
-                text = self._run().steering.pop(event.get("id"), None)
+                request_id = event.get("id")
+                text = run.steering.pop(request_id, None)
                 if text is not None:
+                    self.current["outbox"].pop(request_id, None)
                     self._steering_not_delivered([text])
             return
         if kind == "message_start" and event.get("message", {}).get("role") == "user":
@@ -2700,6 +2813,7 @@ class AITab(QWidget):
             request_id = next((key for key, value in pending.items() if text == value), None)
             if request_id:
                 pending.pop(request_id)
+                self.current["outbox"].pop(request_id, None)
                 self.current["messages"].append({"id": request_id, "role": "user", "text": self.rpc.redact(text)})
                 self._save()
                 self._render()
@@ -2779,8 +2893,12 @@ class AITab(QWidget):
             self._render()
             if self._pending:
                 text, self._pending = self._pending, None
+                recovered_id, run.pending_followup = run.pending_followup, None
                 try:
-                    self._submit(text)
+                    if recovered_id:
+                        self._start_followup(recovered_id, text)
+                    else:
+                        self._submit(text)
                 except RuntimeError as exc:
                     self._error(str(exc))
             return
@@ -2820,14 +2938,16 @@ class AITab(QWidget):
         followups = self._run().followups
         if outcome == "completed" and followups:
             request_id = next(iter(followups))
-            self._start_followup(request_id, followups.pop(request_id))
+            self._start_followup(request_id, followups[request_id])
 
     def _finish_text_run(self, outcome):
         if outcome == "completed":
             pending = list(self._run().steering.values())
+            for request_id in self._run().steering:
+                self.current["outbox"].pop(request_id, None)
             self._run().steering.clear()
         else:
-            pending = self._take_followups()
+            pending = self._take_followups(recover=outcome == "failed")
         self._steering_not_delivered(pending)
         self.timeline.finish(outcome)
         self.current.update(running=False, interrupted=outcome == "failed", outcome=outcome)
@@ -3148,6 +3268,8 @@ class AITab(QWidget):
         if run.redirect:
             pending.append((*run.redirect, "redirecting"))
         pending.extend((request_id, text, "queued") for request_id, text in run.followups.items())
+        pending.extend((request_id, entry["text"], entry["status"]) for request_id, entry in chat["outbox"].items()
+                       if entry["status"] in ("restored", "unknown"))
         chat_id = chat["id"]
         titles = {entry["id"]: entry["title"] for entry in self.store.chats}
         linked = {}
@@ -3426,6 +3548,7 @@ class AITab(QWidget):
         self.api_catalog.cancel()
         self._render_timer.stop()
         self._save_timer.stop()
+        self._draft_save_timer.stop()
         runs = list({id(run): run for run in list(self._runs.values()) + [self._selected_run]}.values())
         for chat in self.store.chats if self.store else []:
             if chat.get("image_job") and not any(run.chat is chat for run in runs):
@@ -3446,7 +3569,8 @@ class AITab(QWidget):
             run.image_tool_requests = {}
             run.parent_request = None
             run.pending = None
-            if run.chat:
+            run.pending_followup = None
+            if run.chat and run.stopped:
                 pending = self._dispatch_run(run, self._take_followups)
                 run.chat["messages"].extend({"role": "system", "text": "Дополнение не доставлено: " + run.rpc.redact(text)}
                                             for text in pending)

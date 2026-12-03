@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from app.ui.ai_tab import AITab
@@ -749,6 +749,130 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(tab.current['outcome'], 'stopped')
                 self.assertFalse(tab._run().followups)
                 self.assertEqual(tab.current['messages'][-1]['text'], 'Дополнение не доставлено: Сообщение на потом')
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_queue_and_separate_drafts_survive_exit_with_explicit_recovery_actions(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                first = tab.current["id"]
+                tab._begin_task("Первая задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab.input.setPlainText("Второй вопрос")
+                tab.queue_btn.click()
+                tab.input.setPlainText("Черновик первого чата")
+                tab.agent_btn.click()
+                second = tab.current["id"]
+                tab.input.setPlainText("Черновик второго чата")
+            finally:
+                tab.shutdown()
+                tab.close()
+
+            restored = AITab(data_dir=root, work_dir=root)
+            try:
+                self.assertEqual(restored.current["id"], second)
+                self.assertEqual(restored.input.toPlainText(), "Черновик второго чата")
+                restored._open_ai_chat(first)
+                self.assertEqual(restored.input.toPlainText(), "Черновик первого чата")
+                row = next(row for row in restored.output.rows.values()
+                           if row.body.toPlainText() == "Второй вопрос")
+                self.assertIn("Ожидало отправки", row.header.text())
+                self.assertFalse(restored.rpc.ready)
+                buttons = {button.text(): button for button in row.findChildren(QPushButton)}
+                self.assertEqual(set(buttons), {"Отправить", "Изменить", "Убрать"})
+                with patch("app.ui.ai_tab.QInputDialog.getMultiLineText", return_value=("Вопрос уточнён", True)):
+                    buttons["Изменить"].click()
+                    APP.processEvents()
+                self.assertIn("Вопрос уточнён", restored.output.toPlainText())
+                buttons["Убрать"].click()
+                APP.processEvents()
+                self.assertNotIn("Вопрос уточнён", restored.output.toPlainText())
+                self.assertEqual(restored.input.toPlainText(), "Черновик первого чата")
+            finally:
+                restored.shutdown()
+                restored.close()
+
+    def test_uncertain_delivery_survives_abrupt_exit_without_replaying(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            restored = None
+            try:
+                tab._begin_task("Первая задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab.input.setPlainText("Ответ на потом")
+                tab.queue_btn.click()
+                tab.input.setPlainText("Следом ещё один")
+                tab.queue_btn.click()
+                with patch.object(tab.rpc, "command"):
+                    tab.rpc._set_busy(False)
+                    tab._event({"type": "agent_end"})
+
+                restored = AITab(data_dir=root, work_dir=root)
+                rows = {row.body.toPlainText(): row for row in restored.output.rows.values()}
+                self.assertIn("Доставка неизвестна", rows["Ответ на потом"].header.text())
+                self.assertIn("Ожидало отправки", rows["Следом ещё один"].header.text())
+                self.assertFalse(restored.rpc.ready)
+                self.assertFalse(restored.rpc.busy)
+            finally:
+                if restored:
+                    restored.shutdown()
+                    restored.close()
+                tab.shutdown()
+                tab.close()
+
+    def test_queue_save_failure_keeps_message_in_the_composer(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab._begin_task("Первая задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab.input.setPlainText("Второй вопрос")
+                with patch.object(tab.store, "save", side_effect=OSError("test write failure")):
+                    tab.queue_btn.click()
+                self.assertEqual(tab.input.toPlainText(), "Второй вопрос")
+                self.assertEqual(tab.current["outbox"], {})
+                self.assertFalse(tab._run().followups)
+                self.assertIn("Не удалось сохранить", tab.status.text())
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_explicit_retry_of_recovered_message_keeps_draft_and_clears_the_outbox(self):
+        from app.core.ai import AIStore
+        from test_ai import FAKE
+        with tempfile.TemporaryDirectory() as root:
+            data = str(Path(root, "data"))
+            script = Path(root, "fake.py")
+            script.write_text(FAKE, encoding="utf-8")
+            store = AIStore(data)
+            chat = store.new_chat(root)
+            chat["outbox"]["saved-id"] = {"text": "Второй вопрос", "status": "sending"}
+            chat["messages"].append({"id": "saved-id", "role": "user", "text": "Второй вопрос"})
+            store.save()
+            tab = AITab(data_dir=data, work_dir=root)
+            try:
+                responses = []
+                tab.rpc.received.connect(responses.append)
+                tab.rpc.start(sys.executable, [str(script)], root, {})
+                wait_for(lambda: tab.rpc.ready)
+                self.assertFalse(any(event.get("command") == "prompt" for event in responses))
+                tab.input.setPlainText("Отдельный черновик")
+                row = tab.output.rows["saved-id"]
+                next(button for button in row.findChildren(QPushButton) if button.text() == "Повторить").click()
+                wait_for(lambda: "Привет" in tab.output.toPlainText() and not tab.rpc.busy)
+                acknowledgments = [event for event in responses if event.get("command") == "prompt"]
+                self.assertEqual(len(acknowledgments), 1)
+                self.assertNotEqual(acknowledgments[0]["id"], "saved-id")
+                self.assertEqual(tab.input.toPlainText(), "Отдельный черновик")
+                reopened = AIStore(data).chats[0]
+                self.assertEqual(reopened["outbox"], {})
+                self.assertEqual([msg["text"] for msg in reopened["messages"] if msg["role"] == "user"],
+                                 ["Второй вопрос"])
             finally:
                 tab.shutdown()
                 tab.close()

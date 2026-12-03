@@ -136,6 +136,7 @@ class AIStore:
                     if chat.get("running"):
                         chat["interrupted"] = True
                         chat["running"] = False
+                    self.restore_outbox(chat)
                     for message in chat["messages"]:
                         if (isinstance(message, dict) and message.get("role") == "image_activity"
                                 and message.get("status") in ("submitting", "queued", "processing")):
@@ -226,6 +227,26 @@ class AIStore:
         self.profiles.append(profile)
         return profile
 
+    @staticmethod
+    def restore_outbox(chat):
+        if not isinstance(chat.get("draft"), str):
+            chat["draft"] = ""
+        stored = chat.get("outbox")
+        restored = {}
+        if isinstance(stored, dict):
+            for request_id, entry in stored.items():
+                if not isinstance(entry, dict) or not isinstance(entry.get("text"), str) or not entry["text"].strip():
+                    continue
+                status = entry.get("status")
+                if status in ("queued", "redirecting", "restored"):
+                    restored[request_id] = {"text": entry["text"], "status": "restored"}
+                elif status in ("steering", "sending", "unknown"):
+                    restored[request_id] = {"text": entry["text"], "status": "unknown"}
+        chat["outbox"] = restored
+        if restored:
+            chat["messages"][:] = [message for message in chat["messages"] if not (
+                isinstance(message, dict) and message.get("role") == "user" and message.get("id") in restored)]
+
     def new_chat(self, folder: str, mode="agent") -> dict:
         chat_id = str(uuid.uuid4())
         sessions = self.root / "sessions"
@@ -238,7 +259,7 @@ class AIStore:
                 "delegated_capabilities": list(self.role["delegated_capabilities"]),
                 "session": str(sessions / f"{chat_id}.jsonl"), "messages": [],
                 "ai_selection": {"profile_id": self.active_profile, "model": self.config["model"]},
-                "running": False, "interrupted": False, "last_activity": time.time()}
+                 "running": False, "interrupted": False, "last_activity": time.time(), "draft": "", "outbox": {}}
         self.chats.insert(0, chat)
         self.active_chat = chat_id
         self.save()
@@ -468,12 +489,12 @@ class PiProcess(QObject):
             self._deadline.start(15000)
         self.process.write((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
 
-    def send_prompt(self, text: str, images=None):
+    def send_prompt(self, text: str, images=None, request_id=None):
         if not self.ready or self.busy:
             raise RuntimeError("Дождитесь готовности или остановки агента")
         self._set_busy(True)
         self._stopping = False
-        self.command({"id": str(uuid.uuid4()), "type": "prompt", "message": text, **({"images": images} if images else {})})
+        self.command({"id": request_id or str(uuid.uuid4()), "type": "prompt", "message": text, **({"images": images} if images else {})})
         self._deadline.start(45000)
 
     def steer(self, request_id: str, text: str):
@@ -523,7 +544,11 @@ class PiProcess(QObject):
                 if not record.get("success", False):
                     self._deadline.stop()
                     self._set_busy(False)
+                    if command == "prompt":
+                        self.received.emit(record)
                     self.error.emit(self.redact(str(record.get("error", "Ошибка Pi"))))
+                    if command == "prompt":
+                        continue
                 elif command == "set_auto_retry":
                     self.command({"type": "set_auto_compaction", "enabled": False})
                 elif command == "set_auto_compaction":

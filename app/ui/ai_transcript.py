@@ -160,6 +160,7 @@ class TranscriptRow(QFrame):
     expansion_changed = pyqtSignal()
     open_chat = pyqtSignal(str)
     open_agent_message = pyqtSignal(str, str)
+    followup_action = pyqtSignal(str, str)
 
     def __init__(self, message, folder, parent=None, image_root=None):
         super().__init__(parent)
@@ -169,6 +170,7 @@ class TranscriptRow(QFrame):
         self._image_root = image_root
         self._image_paths = []
         self._image_widgets = []
+        self._followup_actions = None
         self.expandable = self.role in ("tool", "thinking")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -228,6 +230,30 @@ class TranscriptRow(QFrame):
         self.agent_result.setVisible(expanded)
         self.agent_result_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
 
+    def _show_followup_actions(self, message):
+        status = message.get("status")
+        if status not in ("restored", "unknown"):
+            if self._followup_actions:
+                self._followup_actions.hide()
+            return
+        if self._followup_actions is None:
+            self._followup_actions = QWidget(self)
+            self._followup_actions.setObjectName("aiFollowupRecoveryActions")
+            self._followup_actions.setStyleSheet("QWidget#aiFollowupRecoveryActions { background: transparent; }")
+            layout = QHBoxLayout(self._followup_actions)
+            layout.setContentsMargins(0, 0, 0, 0)
+            request_id = message["id"]
+            for action, title in (("send", "Отправить"), ("edit", "Изменить"), ("remove", "Убрать")):
+                button = QPushButton(title)
+                button.clicked.connect(lambda _checked=False, action=action: self.followup_action.emit(request_id, action))
+                layout.addWidget(button)
+                if action == "send":
+                    self._retry_followup = button
+            layout.addStretch(1)
+            self.layout().addWidget(self._followup_actions)
+        self._retry_followup.setText("Повторить" if status == "unknown" else "Отправить")
+        self._followup_actions.show()
+
     def update_message(self, message):
         snapshot = json.dumps(message, ensure_ascii=False, sort_keys=True)
         if snapshot == self._snapshot:
@@ -252,9 +278,12 @@ class TranscriptRow(QFrame):
                 "queued": ("В очереди", "Агент получит сообщение после завершения текущей задачи"),
                 "steering": ("После инструмента", "Агент получит уточнение после текущего действия"),
                 "redirecting": ("Уточнение", "Текущий ответ прерывается, чтобы применить уточнение"),
+                "restored": ("Ожидало отправки", "Отправьте сообщение вручную"),
+                "unknown": ("Доставка неизвестна", "При повторе агент может получить этот запрос ещё раз"),
             }.get(status, ("", ""))
             self.header.setText(f"Вы · {label}" if label else "Вы")
             self.header.setToolTip(tip)
+            self._show_followup_actions(message)
         elif self.role == "assistant":
             name = "Модель" if message.get("text_chat") else "Агент"
             interrupted = message.get("status") in ("stopped", "failed", "interrupted") if message.get("text_chat") else message.get("status") == "stopped"
@@ -313,6 +342,7 @@ class TranscriptRow(QFrame):
 class AITranscript(QScrollArea):
     open_chat = pyqtSignal(str)
     open_agent_message = pyqtSignal(str, str)
+    followup_action = pyqtSignal(str, str)
 
     def __init__(self, folder, parent=None):
         super().__init__(parent)
@@ -401,6 +431,7 @@ class AITranscript(QScrollArea):
                 row.expansion_changed.connect(self._expanding)
                 row.open_chat.connect(self.open_chat.emit)
                 row.open_agent_message.connect(self.open_agent_message.emit)
+                row.followup_action.connect(self.followup_action.emit)
                 self.rows[key] = row
             else:
                 changed = row.update_message(message) or changed
