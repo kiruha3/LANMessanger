@@ -13,7 +13,7 @@ from PyQt6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QImage, QPainte
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
     QDialog, QDialogButtonBox, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-    QInputDialog, QMenu, QMessageBox, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStyle, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QInputDialog, QMenu, QMessageBox, QProgressBar, QScrollArea, QSpinBox, QSplitter, QStyle, QVBoxLayout, QWidget,
 )
 
 from ..core.ai import (AIStore, JsonLines, KeyVault, PiProcess, PROVIDERS, THINKING_LEVELS, RESPONSE_STYLES,
@@ -28,7 +28,7 @@ from ..core.ai_images import (CLOUDFLARE_MODEL, HORDE_MODEL, HORDE_URL, IMAGE_PR
                               image_bytes, image_content, wait_for_image_cancellations)
 from ..core.ai_installer import RuntimeInstaller, runtime_environment, supported
 from .ai_transcript import AITranscript
-from .ai_chat_tree import AIChatTree
+from .ai_chat_tree import AIChatTree, AIChatTreeItem
 from .ai_instructions import InstructionsDialog
 from .ai_plugins import panel_title
 from .switch import Switch
@@ -301,7 +301,6 @@ class AITab(QWidget):
         super().__init__(parent)
         self._event_run = None
         self._runs = {}
-        self._focused_agent_link = None
         self._pending_chat_selection = None
         self._chat_selection_timer = QTimer(self)
         self._chat_selection_timer.setSingleShot(True)
@@ -369,6 +368,8 @@ class AITab(QWidget):
         self.image_resume_btn.clicked.connect(self._resume_image)
         self.image_resume_btn.hide()
         self.chat_list = AIChatTree()
+        self._chat_tree_structure = {}
+        self._chat_tree_order = ()
         self.chat_list.setHeaderHidden(True)
         self.chat_list.setIndentation(16)
         self.chat_list.setIconSize(QSize(28, 16))
@@ -395,11 +396,6 @@ class AITab(QWidget):
         self.agent_links_btn.clicked.connect(self._agent_links_menu)
         self.agent_links_btn.hide()
         left_layout.addWidget(self.agent_links_btn)
-        self.agent_links_legend = QLabel("Пунктир — запрос ждёт ответа")
-        self.agent_links_legend.setStyleSheet(f"color: {theme.bubbles()['ts']};")
-        self.agent_links_legend.setWordWrap(True)
-        self.agent_links_legend.hide()
-        left_layout.addWidget(self.agent_links_legend)
 
         self.connection_btn = QPushButton()
         self.connection_btn.setIcon(settings_icon())
@@ -847,12 +843,8 @@ class AITab(QWidget):
     def _open_agent_message(self, chat_id, message_id):
         if self._closed:
             return
-        previous_chat = self._current
-        self._focused_agent_link = message_id.rsplit(":", 1)[0]
         self._open_ai_chat(chat_id)
         if self._current and self._current["id"] == chat_id:
-            if self._current is previous_chat:
-                self._refresh_agent_links(reveal=True)
             item = self.chat_list.items.get(chat_id)
             if item:
                 self.chat_list.scrollToItem(item)
@@ -876,33 +868,20 @@ class AITab(QWidget):
             pair = (link["source"], link["target"])
             if chat_id in pair and all(key in self.chat_list.items for key in pair):
                 groups.setdefault(pair, []).append(link)
-        return sorted(groups.values(), key=lambda links: (
-            any(link["id"] == self._focused_agent_link for link in links),
-            any(link["status"] == "waiting" for link in links)), reverse=True)
+        return sorted(groups.values(), key=lambda links: any(link["status"] == "waiting" for link in links),
+                      reverse=True)
 
     def _expand_chat_item(self, item):
         item = item.parent()
         while item:
-            item.setExpanded(True)
+            if not item.isExpanded():
+                item.setExpanded(True)
             item = item.parent()
 
-    def _refresh_agent_links(self, reveal=False):
+    def _refresh_agent_links(self):
         groups = self._selected_agent_link_groups()
-        routes = []
-        for links in groups[:3]:
-            link = links[0]
-            focused = any(entry["id"] == self._focused_agent_link for entry in links)
-            if reveal:
-                for key in ("source", "target"):
-                    self._expand_chat_item(self.chat_list.items[link[key]])
-            routes.append({"source": link["source"], "target": link["target"], "count": len(links),
-                           "waiting": any(entry["status"] == "waiting" for entry in links),
-                           "focused": focused or not routes})
-        self.chat_list.set_routes(routes)
-        overflow = len(groups) - len(routes)
-        self.agent_links_btn.setText(f"Связи: {len(groups)}" + (f" · +{overflow}" if overflow else ""))
+        self.agent_links_btn.setText(f"Связи: {len(groups)}")
         self.agent_links_btn.setVisible(bool(groups))
-        self.agent_links_legend.setVisible(any(route["waiting"] for route in routes))
         waiting, working = self._agent_link_activity()
         chat_id = self._current["id"] if self._current else ""
         descriptions = []
@@ -1193,18 +1172,9 @@ class AITab(QWidget):
         self._check_runtime()
 
     def _fill_chats(self):
-        expanded = {item.data(0, Qt.ItemDataRole.UserRole): item.isExpanded()
-                    for item in [*self.chat_list.items.values(), *(
-                        self.chat_list.topLevelItem(index) for index in range(self.chat_list.topLevelItemCount()))]
-                    if item.childCount()}
-        self.chat_list.blockSignals(True)
-        self.chat_list.set_routes([])
-        self.chat_list.items.clear()
-        self.chat_list.clear()
         selected_id = self._current["id"] if self._current else self.store.active_chat
-        projects = {}
-        counts = {}
-        folder_paths = {chat["id"]: str(Path(chat["folder"]).resolve()) for chat in self.store.chats}
+        resolved = {folder: str(Path(folder).resolve()) for folder in {chat["folder"] for chat in self.store.chats}}
+        folder_paths = {chat["id"]: resolved[chat["folder"]] for chat in self.store.chats}
         folder_keys = {chat_id: os.path.normcase(path) for chat_id, path in folder_paths.items()}
         ordered = sorted(self.store.chats, key=lambda chat: chat.get("last_activity", 0), reverse=True)
         projects_in_order = {key: rank for rank, key in enumerate(dict.fromkeys(
@@ -1223,35 +1193,66 @@ class AITab(QWidget):
         ordered = sorted(ordered, key=lambda chat: (
                 -projects_in_order[folder_keys[chat["id"]]],
                 bool(chat.get("pinned")), chat.get("last_activity", 0)), reverse=True)
+        structure = {chat_id: (folder, parents.get(chat_id)) for chat_id, folder in folder_keys.items()}
+        order = tuple(chat["id"] for chat in ordered)
+        rebuild = self._chat_tree_structure != structure
+        reorder = order != self._chat_tree_order
+        projects = {item.data(0, Qt.ItemDataRole.UserRole): item
+                    for item in (self.chat_list.topLevelItem(index)
+                                 for index in range(self.chat_list.topLevelItemCount()))}
         waiting, working = self._agent_link_activity()
-        for chat in ordered:
-            chat_id = chat["id"]
-            key = folder_keys[chat_id]
-            if key not in projects:
-                project = QTreeWidgetItem(self.chat_list)
-                project.setData(0, Qt.ItemDataRole.UserRole, key)
-                project.setToolTip(0, folder_paths[chat_id])
-                project.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-                projects[key] = project
-            item = QTreeWidgetItem()
-            item.setData(0, Qt.ItemDataRole.UserRole, chat_id)
-            self._style_chat_item(item, chat, waiting.get(chat_id, []), working.get(chat_id, []))
-            self.chat_list.items[chat_id] = item
-            counts[key] = counts.get(key, 0) + 1
-        for chat in ordered:
-            chat_id = chat["id"]
-            parent = self.chat_list.items.get(parents.get(chat_id), projects[folder_keys[chat_id]])
-            parent.addChild(self.chat_list.items[chat_id])
-        for key, project in projects.items():
-            folder = Path(project.toolTip(0))
-            project.setText(0, f"{folder.name or str(folder)} ({counts[key]})")
-            project.setExpanded(expanded.get(key, True))
-        for chat_id, item in self.chat_list.items.items():
-            if item.childCount():
-                item.setExpanded(expanded.get(chat_id, True))
-        if selected_id in self.chat_list.items:
-            self.chat_list.setCurrentItem(self.chat_list.items[selected_id])
-        self.chat_list.blockSignals(False)
+        signals_blocked = self.chat_list.blockSignals(True)
+        updates_enabled = self.chat_list.updatesEnabled()
+        if rebuild or reorder:
+            self.chat_list.setUpdatesEnabled(False)
+        try:
+            if rebuild:
+                expanded = {key: item.isExpanded()
+                            for key, item in (*projects.items(), *self.chat_list.items.items()) if item.childCount()}
+                self.chat_list.items.clear()
+                self.chat_list.clear()
+                projects = {}
+            counts = {}
+            for rank, chat in enumerate(ordered):
+                chat_id = chat["id"]
+                key = folder_keys[chat_id]
+                if key not in projects:
+                    project = AIChatTreeItem(self.chat_list)
+                    project.setData(0, Qt.ItemDataRole.UserRole, key)
+                    project.setToolTip(0, folder_paths[chat_id])
+                    project.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
+                    projects[key] = project
+                projects[key].order = projects_in_order[key]
+                item = self.chat_list.items.get(chat_id)
+                if item is None:
+                    item = AIChatTreeItem()
+                    item.setData(0, Qt.ItemDataRole.UserRole, chat_id)
+                    self.chat_list.items[chat_id] = item
+                item.order = rank
+                self._style_chat_item(item, chat, waiting.get(chat_id, []), working.get(chat_id, []))
+                counts[key] = counts.get(key, 0) + 1
+            if rebuild:
+                for chat_id in order:
+                    parent = self.chat_list.items.get(parents.get(chat_id), projects[folder_keys[chat_id]])
+                    parent.addChild(self.chat_list.items[chat_id])
+                for key, project in projects.items():
+                    folder = Path(project.toolTip(0))
+                    project.setText(0, f"{folder.name or str(folder)} ({counts[key]})")
+                    project.setExpanded(expanded.get(key, True))
+                for chat_id, item in self.chat_list.items.items():
+                    if item.childCount():
+                        item.setExpanded(expanded.get(chat_id, True))
+            elif reorder:
+                self.chat_list.sortItems(0, Qt.SortOrder.AscendingOrder)
+            selected = self.chat_list.items.get(selected_id)
+            if selected and selected is not self.chat_list.currentItem():
+                self.chat_list.setCurrentItem(selected)
+            self._chat_tree_structure = structure
+            self._chat_tree_order = order
+        finally:
+            if rebuild or reorder:
+                self.chat_list.setUpdatesEnabled(updates_enabled)
+            self.chat_list.blockSignals(signals_blocked)
         self._refresh_agent_links()
         self._sync_chat_pulse()
 
@@ -1287,6 +1288,11 @@ class AITab(QWidget):
         state = ("running" if chat.get("running") else
                  "failed" if chat.get("unread_result") and chat.get("result_status", chat.get("outcome")) == "failed" else
                  "ready" if chat.get("unread_result") else "idle")
+        style = (chat["title"], chat["folder"], state, bool(chat.get("pinned")),
+                 tuple(waiting), tuple(working), theme.current())
+        if getattr(item, "chat_style", None) == style:
+            return
+        item.chat_style = style
         status = {"running": "работает", "ready": "готово", "failed": "ошибка", "idle": ""}[state]
         if waiting:
             status = f"Ждёт: {len(waiting)}"
@@ -1513,12 +1519,13 @@ class AITab(QWidget):
         self.folder_label.setAccessibleName(f"Рабочая папка: {self.work_dir}")
         self.workspace_path.setText(self.work_dir)
         self.output.folder = self.work_dir
-        self._refresh_agent_links(reveal=True)
+        self._refresh_agent_links()
         self.chat_list.blockSignals(True)
         item = self.chat_list.items.get(self.current["id"])
         if item:
             self._expand_chat_item(item)
-            self.chat_list.setCurrentItem(item)
+            if self.chat_list.currentItem() is not item:
+                self.chat_list.setCurrentItem(item)
         self.chat_list.blockSignals(False)
         if not self.timeline or not self._task_busy():
             self.timeline = Timeline(self.current["messages"], self.rpc.redact)

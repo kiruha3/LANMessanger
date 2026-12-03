@@ -307,6 +307,11 @@ class AITabTests(unittest.TestCase):
                 self.assertTrue(branch.isExpanded())
                 self.assertIs(tab.chat_list.currentItem(), tab.chat_list.items[target["id"]])
                 self.assertIn("route:in", tab.output.rows)
+                back = next(button for button in tab.output.rows["route:in"].findChildren(QPushButton)
+                            if button.text() == "К запросу")
+                QTest.mouseClick(back, Qt.MouseButton.LeftButton)
+                wait_for(lambda: tab.current is source)
+                self.assertIn("route:out", tab.output.rows)
             finally:
                 tab.shutdown()
                 tab.close()
@@ -331,24 +336,25 @@ class AITabTests(unittest.TestCase):
                 items = [tree.topLevelItem(0), tree.items[source["id"]], tree.items[target["id"]]]
 
                 def positions():
-                    return [tree.visualRect(tree.indexFromItem(item, 0)).left() for item in items]
+                    return [tree.visualItemRect(item).translated(tree.viewport().pos()) for item in items]
 
                 before = positions()
-                gutter = tree.columnViewportPosition(0)
+                self.assertEqual(tree.model().columnCount(), 1)
+                self.assertEqual(len({rect.height() for rect in before}), 1)
+                self.assertTrue(tree.uniformRowHeights())
+                self.assertEqual(tree.viewport().x(), tree.viewport().y())
                 for chat, linked in ((target, True), (unrelated, False), (source, True)):
                     index = tree.indexFromItem(tree.items[chat["id"]], 0)
                     QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=tree.visualRect(index).center())
                     APP.processEvents()
                     self.assertIs(tab.current, chat)
-                    self.assertEqual(bool(tree.routes), linked)
+                    self.assertEqual(tab.agent_links_btn.isVisible(), linked)
                     self.assertEqual(positions(), before)
-                    self.assertEqual(tree.columnViewportPosition(0), gutter)
-                self.assertLessEqual(gutter, 12)
             finally:
                 tab.shutdown()
                 tab.close()
 
-    def test_agent_link_menu_focuses_overflow_without_moving_existing_chats(self):
+    def test_agent_link_menu_lists_both_directions_and_reveals_request(self):
         from PyQt6.QtWidgets import QMenu
 
         with tempfile.TemporaryDirectory() as root:
@@ -369,17 +375,17 @@ class AITabTests(unittest.TestCase):
                 tab._fill_chats()
                 tab._render()
                 self.assertEqual(len(tab.chat_list.items), 50)
-                self.assertEqual(tab.agent_links_btn.text(), "Связи: 5 · +2")
-                self.assertEqual(len(tab.chat_list.routes), 3)
+                self.assertEqual(tab.agent_links_btn.text(), "Связи: 5")
                 QTest.mouseClick(tab.agent_links_btn, Qt.MouseButton.LeftButton)
                 menu = next(menu for menu in tab.findChildren(QMenu) if menu.isVisible())
+                self.assertCountEqual([action.text() for action in menu.actions()],
+                                      ["От: Исполнитель 0", *(f"К: Исполнитель {i}" for i in range(4))])
                 action = next(action for action in menu.actions() if action.text() == "К: Исполнитель 0")
-                action.trigger()
-                menu.close()
-                wait_for(lambda: tab._focused_agent_link == "request-0")
-                self.assertEqual(tab._focused_agent_link, "request-0")
-                self.assertEqual(tab.chat_list.routes[0]["target"], others[0]["id"])
-                self.assertTrue(any(route["source"] == others[0]["id"] for route in tab.chat_list.routes))
+                with patch.object(tab.output, "reveal_message", wraps=tab.output.reveal_message) as reveal:
+                    action.trigger()
+                    menu.close()
+                    wait_for(lambda: reveal.called)
+                    reveal.assert_called_once_with("request-0:out")
                 self.assertIs(tab.current, current)
             finally:
                 tab.shutdown()
@@ -521,8 +527,8 @@ class AITabTests(unittest.TestCase):
                 self.assertIsNone(tab.chat_list.items[existing["id"]].parent().parent())
                 self.assertIn("Ждёт: 2", tab.chat_list.items[child_id].text(0))
                 self.assertIn("По запросу", tab.agent_link_status.text())
-                self.assertEqual(len(tab.chat_list.routes), 3)
-                self.assertTrue(all(route["waiting"] for route in tab.chat_list.routes))
+                self.assertIn("Ждёт ответ от", tab.agent_link_status.text())
+                self.assertEqual(tab.agent_links_btn.text(), "Связи: 3")
                 outbound = next(link for link in tab.store.agent_links.values() if link["target"] == grandchild_id)
                 self.assertIn(outbound["id"] + ":out", tab.output.rows)
                 tab._open_agent_message(grandchild_id, outbound["id"] + ":in")
@@ -984,6 +990,29 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(group.child(1).data(0, Qt.ItemDataRole.UserRole), new["id"])
             finally:
                 restored.shutdown(); restored.close()
+
+    def test_chat_tree_keeps_items_when_existing_chats_change_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                older = tab.current
+                tab.agent_btn.click()
+                newer = tab.current
+                old_item = tab.chat_list.items[older["id"]]
+                new_item = tab.chat_list.items[newer["id"]]
+                project = old_item.parent()
+                tab._open_ai_chat(older["id"])
+                tab._begin_task("Move an existing chat to the top")
+
+                self.assertIs(tab.chat_list.items[older["id"]], old_item)
+                self.assertIs(tab.chat_list.items[newer["id"]], new_item)
+                self.assertIs(project.child(0), old_item)
+                self.assertIs(tab.chat_list.currentItem(), old_item)
+                tab._fill_chats()
+                self.assertIs(tab.chat_list.items[older["id"]], old_item)
+            finally:
+                tab.shutdown()
+                tab.close()
 
     def test_chat_list_pulses_running_tasks_highlights_unread_results_and_restores_them(self):
         with tempfile.TemporaryDirectory() as root:
