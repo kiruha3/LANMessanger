@@ -282,6 +282,9 @@ class MainWindow(QMainWindow):
         self.reminder.connect(self._show_reminder)
         self.engine.on_notification = lambda note: self.notif_received.emit()
         self.notif_received.connect(self._update_notif_badge)
+        self._room_refresh_timer = QTimer(self)
+        self._room_refresh_timer.setSingleShot(True)
+        self._room_refresh_timer.timeout.connect(self.refresh)
         self.engine.on_rooms_changed = lambda: self.rooms_changed.emit()
         self.rooms_changed.connect(self._on_rooms_changed)
 
@@ -645,8 +648,8 @@ class MainWindow(QMainWindow):
         self.select_chat(f"room:{hub_key}/{room}")
 
     def _on_rooms_changed(self):
-        self._sig = None  # состав/список комнат изменился — перерисовать
-        self.refresh()
+        if not self._room_refresh_timer.isActive():
+            self._room_refresh_timer.start(60)
 
     # --- скан сети (фон, живые строки) ---
 
@@ -768,7 +771,7 @@ class MainWindow(QMainWindow):
                   for n in nodes),
             tuple(sorted(
                 (r.get("hub_key", ""), r.get("room", ""),
-                 len(r.get("members") or []),
+                 tuple(r.get("members") or ()),
                  self.engine.unread_count(self._room_key(r)))
                 for r in rooms)),
             tuple(sorted(scanned.items())),

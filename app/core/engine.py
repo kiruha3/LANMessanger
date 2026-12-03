@@ -91,6 +91,9 @@ class Engine:
         self.connections.on_events = self._on_events_packet
         self._remind_interval = 30.0
         self._dial_attempts: dict[str, float] = {}
+        self._dial_lock = threading.Lock()
+        self._dialing: set[str] = set()
+        self._retry_after: dict[str, float] = {}
         self.discovery.on_node_new = self._auto_connect
         self.discovery.on_node_update = self._auto_connect
         self.theme = "light"
@@ -277,12 +280,17 @@ class Engine:
     def _on_peer_connected(self, key: str):
         """Новый канал — отдать свои события (включая tombstones)
         и перезайти в комнаты этого хаба (после обрыва членство теряется)."""
+        with self.connections._lock:
+            pc = self.connections.conns.get(key)
+        if not (pc and pc.alive):
+            return
+
         def _send():
-            time.sleep(0.5)
-            with self.connections._lock:
-                pc = self.connections.conns.get(key)
-            if not (pc and pc.alive):
+            if self._wd_stop.wait(0.5):
                 return
+            with self.connections._lock:
+                if self.connections.conns.get(key) is not pc or not pc.alive:
+                    return
             # re-join комнат, привязанных к этому хабу
             for entry in self.my_rooms:
                 if entry["hub_key"] == key:
@@ -320,17 +328,41 @@ class Engine:
         """Канал к узлу поднимается сам, как только он обнаружен:
         достучаться сможет хотя бы одна из сторон."""
         self._check_peer_version(node)
-        if self._is_own_key(node.key):
-            return  # сам себе хаб не нужен
-        if not node.online or self.connections.is_connected(node.key):
+        if node.online:
+            self._schedule_peer_dial(node.key, node.ip, node.tcp_port)
+
+    def _schedule_peer_dial(self, key, ip, port, reconnect=False):
+        if self._is_own_key(key) or self._wd_stop.is_set():
             return
-        now = protocol.now()
-        if now - self._dial_attempts.get(node.key, 0) < 30:
-            return
-        self._dial_attempts[node.key] = now
-        threading.Thread(target=self.connections.get_or_dial,
-                         args=(node.key, node.ip, node.tcp_port),
-                         daemon=True).start()
+        with self._dial_lock:
+            if key in self._dialing or self.connections.is_connected(key):
+                return
+            now = time.monotonic()
+            delay = 0.0
+            if reconnect:
+                delay = max(1.0, self._retry_after.get(key, now) - now)
+                self._retry_after[key] = now + delay + 5.0
+            elif now < self._dial_attempts.get(key, now - 30.0) + 30.0:
+                return
+            self._dial_attempts[key] = now + delay
+            self._dialing.add(key)
+
+        def _connect():
+            peer = None
+            try:
+                if not self._wd_stop.wait(delay):
+                    peer = self.connections.get_or_dial(key, ip, port)
+            finally:
+                with self._dial_lock:
+                    self._dialing.discard(key)
+            if peer and not self.connections.is_connected(key):
+                self._schedule_peer_dial(key, ip, port, reconnect=True)
+
+        try:
+            threading.Thread(target=_connect, daemon=True).start()
+        except RuntimeError:
+            with self._dial_lock:
+                self._dialing.discard(key)
 
     def chat(self, key: str) -> list[ChatMessage]:
         """История чата: из памяти, при первом обращении — подгрузка из БД."""
@@ -378,17 +410,7 @@ class Engine:
         Кто может достучаться — тот и подключается, ждать сообщения не нужно."""
         while True:
             for node in self.discovery.registry.snapshot():
-                if self._is_own_key(node.key):
-                    continue  # не дозваниваемся до самих себя
-                if self.connections.is_connected(node.key):
-                    continue
-                now = protocol.now()
-                if now - self._dial_attempts.get(node.key, 0) < 30:
-                    continue
-                self._dial_attempts[node.key] = now
-                threading.Thread(target=self.connections.get_or_dial,
-                                 args=(node.key, node.ip, node.tcp_port),
-                                 daemon=True).start()
+                self._schedule_peer_dial(node.key, node.ip, node.tcp_port)
             if self._wd_stop.wait(15):
                 return
 
@@ -813,8 +835,9 @@ class Engine:
         if ptype == "hub_members":
             # клиентская сторона: хаб прислал состав комнаты
             entry = self._my_room(pc.key, room)
-            if entry:
-                entry["members"] = list(pkt.get("members") or [])
+            members = list(pkt.get("members") or [])
+            if entry and entry.get("members", []) != members:
+                entry["members"] = members
                 if self.on_rooms_changed:
                     self.on_rooms_changed()
             return
@@ -872,16 +895,8 @@ class Engine:
         а как клиент — немедленно переподключаемся (не ждём watchdog)."""
         for room in list(self.rooms):
             self._room_remove(room, key)
-        if self._wd_stop.is_set():
-            return  # сами останавливаемся — не переподключаемся
-        self._dial_attempts.pop(key, None)  # сброс троттла — дозвон сразу
         ip, _, port = key.rpartition(":")
-
-        def _redial():
-            time.sleep(1.0)
-            if not self._wd_stop.is_set():
-                self.connections.get_or_dial(key, ip, int(port))
-        threading.Thread(target=_redial, daemon=True).start()
+        self._schedule_peer_dial(key, ip, int(port), reconnect=True)
 
     def _rejoin_loop(self, hub_key: str, room: str, password: str = None):
         """Пере-join сохранённой комнаты: ретраи каждые 15 сек до успеха."""
