@@ -33,7 +33,7 @@ def chat_endpoint(endpoint):
 class TextCompletion(QObject):
     delta = pyqtSignal(str)
     completed = pyqtSignal()
-    failed = pyqtSignal(str)
+    failed = pyqtSignal(str, bool)
     MAX_BUFFER = 1024 * 1024
 
     def __init__(self, parent=None):
@@ -73,9 +73,9 @@ class TextCompletion(QObject):
                 reply.abort()
             reply.deleteLater()
 
-    def _fail(self, text):
+    def _fail(self, text, rejected=False):
         self.cancel()
-        self.failed.emit(text)
+        self.failed.emit(text, rejected)
 
     def _read(self, reply):
         if reply is not self._reply:
@@ -161,7 +161,8 @@ class TextCompletion(QObject):
                 detail = self._error_text(json.loads(self._body).get("error", ""))
             except (ValueError, AttributeError, RecursionError):
                 detail = ""
-            self._fail(f"Ошибка API (HTTP {status}). {detail}".rstrip())
+            rejected = status in (400, 401, 403, 404, 405, 413, 415, 422, 429)
+            self._fail(f"Ошибка API (HTTP {status}). {detail}".rstrip(), rejected)
             return
         if reply.error() != QNetworkReply.NetworkError.NoError:
             self._fail("Поток ответа прерван. " + reply.errorString())

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from app.ui.ai_tab import AITab
@@ -30,6 +30,93 @@ def wait_for(predicate, timeout=5):
 
 
 class AITabTests(unittest.TestCase):
+    def test_api_queue_edits_waiting_questions_and_sends_in_order_from_their_chat(self):
+        calls = []
+        release_first = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.path, self.headers.get("Authorization"), payload))
+                if payload["messages"][-1]["content"] == "Первый вопрос":
+                    release_first.wait(8)
+                body = json.dumps({"choices": [{"message": {"content": "Ответ"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        with (tempfile.TemporaryDirectory() as root,
+              ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+              patch("app.ui.ai_tab.rpc_command", side_effect=AssertionError("Plain chat must never start Pi"))):
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            tab = AITab(data_dir=root, work_dir=root)
+            tab.show()
+            try:
+                tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
+                tab.key.setText("account-a-secret")
+                tab.model.setEditText("model-a")
+                tab.new_btn.click()
+                first = tab.current
+                tab.context_answers.setValue(1)
+
+                def enter(text):
+                    tab.input.setPlainText(text)
+                    QTest.keyClick(tab.input, Qt.Key.Key_Return)
+
+                enter("Первый вопрос")
+                wait_for(lambda: len(calls) == 1)
+                self.assertIn("Enter — после ответа", tab.input.placeholderText())
+                for question in ("Второй вопрос", "Убрать этот", "Оставить этот"):
+                    enter(question)
+                    self.assertEqual(tab.input.toPlainText(), "")
+                self.assertEqual(len(calls), 1)
+                second_id, removed_id, last_id = [key for key, entry in first["outbox"].items()
+                                                  if entry["status"] == "queued"]
+                row = tab.output.rows[second_id]
+                self.assertIn("В очереди", row.header.text())
+                self.assertFalse(row.property("inContext"))
+                with patch("app.ui.ai_tab.QInputDialog.getMultiLineText", return_value=("Исправленный вопрос", True)):
+                    next(button for button in row.findChildren(QPushButton) if button.text() == "Изменить").click()
+                    wait_for(lambda: first["outbox"][second_id]["text"] == "Исправленный вопрос")
+                row = tab.output.rows[removed_id]
+                next(button for button in row.findChildren(QPushButton) if button.text() == "Убрать").click()
+                wait_for(lambda: removed_id not in first["outbox"])
+
+                tab.new_btn.click()
+                other = tab.current
+                second_profile = tab.store.add_profile("B")
+                tab._fill_accounts()
+                tab.account.setCurrentIndex(tab.account.findData(second_profile["id"]))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/other")
+                tab.model.setEditText("model-b")
+                tab.key.setText("account-b-secret")
+                tab.input.setPlainText("Черновик B")
+                release_first.set()
+                wait_for(lambda: len(calls) == 3 and not first["running"])
+                self.assertIs(tab.current, other)
+                self.assertEqual(tab.input.toPlainText(), "Черновик B")
+                self.assertEqual(other["messages"], [])
+                self.assertEqual(first["outbox"], {})
+                for (_, key, payload), expected in zip(calls[1:], ("Исправленный вопрос", "Оставить этот")):
+                    self.assertEqual(key, "Bearer account-a-secret")
+                    self.assertEqual(payload, {"model": "model-a", "stream": True, "messages": [
+                        {"role": "assistant", "content": "Ответ"}, {"role": "user", "content": expected}]})
+                self.assertEqual([path for path, _, _ in calls], ["/v1/chat/completions"] * 3)
+                messages = {message["id"]: message for message in first["messages"]}
+                self.assertEqual(messages[second_id]["text"], "Исправленный вопрос")
+                self.assertEqual(messages[last_id]["text"], "Оставить этот")
+                self.assertNotIn("account-a-secret", Path(root, "state.json").read_text(encoding="utf-8"))
+            finally:
+                release_first.set()
+                tab.shutdown(); tab.close()
+                server.shutdown(); worker.join()
+
     def test_plain_chat_sends_highlighted_context_over_http_and_reopens_without_pi(self):
         requests = []
         release_stream = threading.Event()
@@ -112,6 +199,71 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(reopened.current["messages"][-1]["text"], "Частичный ответ")
             finally:
                 reopened.shutdown(); reopened.close()
+
+    def test_api_stop_before_confirmation_pauses_queue_and_reopen_requires_explicit_retry(self):
+        calls = []
+        release_first = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append(payload["messages"][-1]["content"])
+                if len(calls) == 1:
+                    release_first.wait(8)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+        with (tempfile.TemporaryDirectory() as root,
+              ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server):
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            tab = AITab(data_dir=root, work_dir=root)
+            reopened = None
+            try:
+                tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
+                tab.model.setEditText("test-model")
+                tab.new_btn.click()
+                tab.input.setPlainText("Первый")
+                tab.send_btn.click()
+                wait_for(lambda: calls == ["Первый"])
+                tab.input.setPlainText("Второй")
+                tab.send_btn.click()
+                tab.input.setPlainText("Черновик")
+                tab.stop_btn.click()
+                self.assertEqual(list(entry["status"] for entry in tab.current["outbox"].values()),
+                                 ["unknown", "restored"])
+                tab.shutdown(); tab.close()
+                reopened = AITab(data_dir=root, work_dir=root)
+                QTest.qWait(120)
+                self.assertEqual(calls, ["Первый"])
+                self.assertEqual(reopened.input.toPlainText(), "Черновик")
+                first, second = reopened.current["outbox"]
+                reopened._recover_followup(second, "send")
+                self.assertEqual(calls, ["Первый"])
+                with patch("app.ui.ai_tab.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+                    reopened._recover_followup(first, "send")
+                self.assertEqual(calls, ["Первый"])
+                with patch("app.ui.ai_tab.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                    reopened._recover_followup(first, "send")
+                    reopened._recover_followup(first, "send")
+                wait_for(lambda: calls == ["Первый", "Первый", "Второй"] and not reopened._task_busy())
+                self.assertEqual(reopened.current["outbox"], {})
+                self.assertEqual(reopened.input.toPlainText(), "Черновик")
+                self.assertEqual([msg["id"] for msg in reopened.current["messages"] if msg["role"] == "user"],
+                                 [first, second])
+            finally:
+                release_first.set()
+                if reopened:
+                    reopened.shutdown(); reopened.close()
+                tab.shutdown(); tab.close()
+                server.shutdown(); worker.join()
 
     def test_role_inspector_shows_role_model_and_capabilities(self):
         with tempfile.TemporaryDirectory() as root:

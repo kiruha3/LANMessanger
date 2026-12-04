@@ -212,7 +212,8 @@ class AITab(QWidget):
                               image_status_requests={}, agent_requests={}, agent_parent_request=None, agent_depth=0,
                                draft=chat.get("draft", "") if chat else "", disabled_tools=(), steering={},
                                followups={}, redirect=None, pending_followup=None,
-                              using_tools=False, agent_active=False, context_usage=None, text_api=None, text_reply=None)
+                              using_tools=False, agent_active=False, context_usage=None, text_api=None, text_reply=None,
+                              text_request=None, text_next=None, text_can_continue=True)
         run.attachments = []
         run.sent_images = []
         for signal, handler in ((run.rpc.received, self._event), (run.rpc.error, self._error),
@@ -942,7 +943,8 @@ class AITab(QWidget):
 
     def _task_busy(self):
         run = self._run()
-        return run.rpc.busy or run.images.busy or bool(run.redirect) or bool(run.text_api and run.text_api.busy)
+        return (run.rpc.busy or run.images.busy or bool(run.redirect)
+                or run.text_next is not None or bool(run.text_api and run.text_api.busy))
 
     def _select_free_images(self):
         if not self.store or self._task_busy() or self._pending or self._installing or self._logging_in:
@@ -1807,8 +1809,9 @@ class AITab(QWidget):
             try:
                 self.store.save()
             except OSError as exc:
-                self.status.setText(f"Не удалось сохранить историю ИИ: {exc}")
-                self.status.show()
+                if self._visible_run():
+                    self.status.setText(f"Не удалось сохранить историю ИИ: {exc}")
+                    self.status.show()
             else:
                 return True
         return False
@@ -1833,14 +1836,19 @@ class AITab(QWidget):
     def _recover_followup(self, request_id, action):
         chat = self.current
         entry = chat["outbox"].get(request_id) if chat else None
-        if not entry or entry["status"] not in ("restored", "unknown", "rejected"):
+        plain = self._is_plain_chat()
+        if not entry or (entry["status"] not in ("restored", "unknown", "rejected")
+                         and not (plain and entry["status"] == "queued")):
             return
-        if action == "send":
+        if action in ("send", "rebind"):
             if self._task_busy() or self._pending or not self.send_btn.isEnabled():
                 self.status.setText("Дождитесь завершения текущей задачи, чтобы отправить сохранённое сообщение.")
                 self.status.show()
                 return
-            self._send_task(entry["text"], request_id)
+            if plain:
+                self._resume_plain_queue(request_id, entry, rebind=action == "rebind")
+            elif action == "send":
+                self._send_task(entry["text"], request_id)
             return
         if action == "edit":
             text, accepted = QInputDialog.getMultiLineText(
@@ -1848,9 +1856,13 @@ class AITab(QWidget):
             if not accepted or not text.strip() or self.current is not chat or chat["outbox"].get(request_id) != entry:
                 return
             entry = {**entry, "text": text.strip()}
-        else:
+        elif action == "remove":
             entry = None
+        else:
+            return
         if self._write_outbox(request_id, entry):
+            if plain:
+                self._controls(self._task_busy())
             self._render()
 
     def _save_connection(self):
@@ -1877,6 +1889,10 @@ class AITab(QWidget):
 
     def _send(self):
         text = self.input.toPlainText().strip()
+        if self._is_plain_chat():
+            if text and self.send_btn.isEnabled():
+                self._submit_plain_text(text)
+            return
         if self._can_followup():
             if self.send_btn.isEnabled() and self._followup_text_ready(text):
                 request_id = str(uuid.uuid4())
@@ -1899,9 +1915,6 @@ class AITab(QWidget):
             self._run().config = dict(self.store.config)
             self._run().key = self.key.text().strip()
             self._run().profile_id = self.store.active_profile
-            if self._is_plain_chat():
-                self._send_plain_text(text)
-                return
             self._run().sent_images = [] if recovered_id else list(self._run().attachments)
             self._run().prompt_images = [image_content(path) for path in self._run().sent_images]
             image_connections = self._image_connections()
@@ -1926,43 +1939,158 @@ class AITab(QWidget):
             else:
                 self._error(str(exc))
 
-    def _send_plain_text(self, text):
-        run = self._run()
-        if run.config["provider"] != "lanmessenger-api":
+    def _plain_selection(self):
+        config = self._save_connection()
+        if config["provider"] != "lanmessenger-api":
             raise ValueError("Для обычного чата выберите «Совместимый API» под шестерёнкой рядом с моделью.")
-        if not run.config["model"]:
+        if not config["model"]:
             raise ValueError("Выберите модель через шестерёнку или введите её ID в поле рядом.")
-        url = chat_endpoint(run.config["endpoint"])
-        context = context_messages(run.chat["messages"], self._context_answer_count())
+        chat_endpoint(config["endpoint"])
+        return {"profile_id": self.store.active_profile, "provider": config["provider"], "model": config["model"],
+                "endpoint": config["endpoint"], "answers": self._context_answer_count(),
+                "requires_key": bool(self.key.text().strip())}
+
+    def _plain_error(self, message):
+        if self._visible_run():
+            self.status.setText(str(message))
+            self.status.show()
+
+    def _submit_plain_text(self, text):
+        run = self._run()
+        request_id = str(uuid.uuid4())
+        outbox = run.chat["outbox"]
+        active = run.text_api is not None or run.text_next is not None
+        try:
+            selection = run.text_selection if active else self._plain_selection()
+            status = "queued" if active and run.text_can_continue else "restored"
+            entry = {"kind": "plain_text", "text": text, "status": status, "selection": selection}
+            if not active and not outbox:
+                self._start_plain_entry(request_id, entry, clear_draft=True)
+            elif self._write_outbox(request_id, entry, clear_draft=True):
+                self._followup_added()
+                if not active:
+                    self._plain_error("Сначала отправьте первый сохранённый вопрос из очереди.")
+        except (OSError, ValueError) as exc:
+            self._plain_error(exc)
+
+    def _resume_plain_queue(self, request_id, entry, rebind):
+        if request_id != next(iter(self.current["outbox"]), None):
+            self._plain_error("Сначала отправьте или уберите первый вопрос в очереди.")
+            return
+        if entry["status"] == "unknown" and QMessageBox.question(
+                self, "Повторить сообщение", "Предыдущий запрос мог дойти до API. Отправить его повторно?") != QMessageBox.StandardButton.Yes:
+            return
+        if self.current["outbox"].get(request_id) is not entry or self._task_busy():
+            return
+        try:
+            if rebind:
+                entry = {**entry, "selection": self._plain_selection()}
+            self._start_plain_entry(request_id, entry, resume=True)
+        except (OSError, ValueError) as exc:
+            self._plain_error(exc)
+
+    def _plain_destination(self, entry):
+        selection = entry.get("selection", {})
+        profile_id = selection.get("profile_id")
+        profile = next((profile for profile in self.store.profiles if profile["id"] == profile_id), None)
+        config = (self.store.config if profile_id == self.store.active_profile else profile["config"]) if profile else {}
+        provider = "lanmessenger-api"
+        if (selection.get("provider") != provider or config.get("provider") != provider
+                or config.get("endpoint") != selection.get("endpoint") or not selection.get("model")):
+            raise ValueError("Подключение в очереди изменилось. Выберите аккаунт и нажмите «С текущим аккаунтом».")
+        key = self._profile_keys.get(profile_id)
+        if key is None:
+            saved = KeyVault(self.store.profile_root(profile_id)).load()
+            key = saved.get("key", "") if saved.get("provider") == provider else ""
+        if not key and selection.get("requires_key"):
+            raise ValueError("Введите API-ключ для этого аккаунта и нажмите «С текущим аккаунтом».")
+        return selection, chat_endpoint(selection["endpoint"]), key
+
+    def _start_plain_entry(self, request_id, entry, clear_draft=False, resume=False):
+        run = self._run()
+        chat = run.chat
+        selection, url, key = self._plain_destination(entry)
+        answers = selection.get("answers", DEFAULT_CONTEXT_ANSWERS)
+        context = context_messages(chat["messages"], max(0, answers))
         messages = [{"role": message["role"], "content": message["text"]} for message in context]
-        messages.append({"role": "user", "content": text})
-        if run.text_api is None:
-            run.text_api = TextCompletion(self)
-            run.text_api.delta.connect(lambda delta: self._dispatch_run(run, self._plain_text_delta, delta))
-            run.text_api.completed.connect(lambda: self._dispatch_run(run, self._finish_plain_text, "completed"))
-            run.text_api.failed.connect(lambda error: self._dispatch_run(run, self._finish_plain_text, "failed", error))
+        messages.append({"role": "user", "content": entry["text"]})
+        previous = dict(chat["outbox"])
+        if resume:
+            for queued_id, queued in previous.items():
+                if queued_id != request_id and queued["status"] == "restored":
+                    chat["outbox"][queued_id] = {**queued, "status": "queued"}
+        sending = {**entry, "status": "sending", "attempt": str(uuid.uuid4())}
+        if not self._write_outbox(request_id, sending, clear_draft=clear_draft):
+            chat["outbox"] = previous
+            return False
+        run.text_request = request_id
+        run.text_selection = selection
+        run.text_can_continue = True
         run.text_reply = None
-        self._begin_task(text)
-        run.text_api.start(url, run.config["model"], run.key, messages)
+        run.key = key
+        api = run.text_api = TextCompletion(self)
+        api.delta.connect(lambda delta: self._plain_event(run, api, self._plain_text_delta, delta))
+        api.completed.connect(lambda: self._plain_event(run, api, self._finish_plain_text, "completed"))
+        api.failed.connect(lambda error, rejected: self._plain_event(run, api, self._finish_plain_text, "failed", error, rejected))
+        chat.update(running=True, outcome="running", interrupted=False, unread_result=False,
+                    provider=selection["provider"], model=selection["model"], profile_id=selection["profile_id"])
+        chat.pop("last_error", None)
+        if chat["title"] == "Новый чат" and not chat.get("title_custom"):
+            chat["title"] = entry["text"].replace("\n", " ")[:45]
+        self.timeline = Timeline(chat["messages"], run.rpc.redact)
+        if clear_draft and self._visible_run():
+            self.input.clear()
+        if self._visible_run():
+            self.status.hide()
+            self.error_settings_btn.hide()
+        self._update_chat_item(chat)
+        api.start(url, selection["model"], key, messages)
         self._controls(True)
         self._set_activity("Ожидает ответа модели…", True)
+        self._render()
+        return True
+
+    def _plain_event(self, run, api, handler, *args):
+        if not self._closed and run.text_api is api:
+            self._dispatch_run(run, handler, *args)
 
     def _plain_text_delta(self, text):
         run = self._run()
         if run.text_reply is None:
-            run.text_reply = {"id": str(uuid.uuid4()), "role": "assistant", "text": "", "status": "running"}
+            entry = run.chat["outbox"].pop(run.text_request)
+            run.chat["messages"].append({"id": run.text_request, "role": "user", "text": entry["text"]})
+            run.text_reply = {"id": str(uuid.uuid4()), "role": "assistant", "text": text, "status": "running"}
             run.chat["messages"].append(run.text_reply)
+            run.text_can_continue = self._save()
             self._set_activity("", False)
-        run.text_reply["text"] += text
+        else:
+            run.text_reply["text"] += text
         if not self._render_timer.isActive() and self._visible_run():
             self._render_timer.start(50)
         if not self._save_timer.isActive():
             self._save_timer.start(300)
 
-    def _finish_plain_text(self, outcome, error=""):
-        if self._closed:
-            return
+    def _pause_plain_queue(self, run):
+        run.text_next = None
+        run.text_can_continue = False
+        for request_id, entry in run.chat["outbox"].items():
+            if entry["status"] == "queued":
+                run.chat["outbox"][request_id] = {**entry, "status": "restored"}
+
+    def _finish_plain_text(self, outcome, error="", rejected=False):
+        run = self._run()
+        api, run.text_api = run.text_api, None
+        api.cancel()
+        api.deleteLater()
+        entry = run.chat["outbox"].get(run.text_request)
+        if entry:
+            run.chat["outbox"][run.text_request] = {**entry, "status": "rejected" if rejected else "unknown"}
+        run.text_request = None
+        if outcome != "completed" or not run.text_can_continue:
+            self._pause_plain_queue(run)
         guidance = self._error_guidance(error) if error else ""
+        if run.key:
+            guidance = guidance.replace(run.key, "<ключ скрыт>")
         self.timeline.finish(outcome, cause="user" if outcome == "stopped" else "", detail=guidance)
         self.current.update(running=False, interrupted=False, outcome=outcome)
         if guidance:
@@ -1974,9 +2102,31 @@ class AITab(QWidget):
                 self.error_settings_btn.show()
         self._mark_chat_result(self.current, outcome)
         self._set_activity("", False)
-        self._update_chat_item(self.current)
-        self._controls(False)
+        saved = self._save()
+        head = next(iter(run.chat["outbox"].values()), None)
+        if not saved:
+            self._pause_plain_queue(run)
+        elif head and head["status"] == "queued" and run.text_can_continue:
+            run.text_next = token = object()
+            QTimer.singleShot(0, lambda: self._dispatch_run(run, self._continue_plain_queue, token))
+        self._controls(self._task_busy())
+        self._render()
+
+    def _continue_plain_queue(self, token):
+        run = self._run()
+        if self._closed or run.text_next is not token:
+            return
+        run.text_next = None
+        request_id, entry = next(iter(run.chat["outbox"].items()), (None, None))
+        if entry and entry["status"] == "queued" and not self._task_busy():
+            try:
+                if self._start_plain_entry(request_id, entry):
+                    return
+            except (OSError, ValueError) as exc:
+                self._plain_error(exc)
+        self._pause_plain_queue(run)
         self._save()
+        self._controls(False)
         self._render()
 
     def _start_text_run(self, text, recovered_id=None):
@@ -2498,11 +2648,13 @@ class AITab(QWidget):
         self.instructions_btn.setEnabled(self.response_style.isEnabled())
         show_followups = self.rpc.ready and (self.rpc.busy or bool(self._run().redirect)) and not self.images.busy
         can_followup = self._can_followup()
-        self.send_btn.setEnabled((not active or can_followup) and not self._logging_in and not self._installing and bool(self.current) and (plain or Path(self.work_dir).is_dir()))
-        self.send_btn.setAccessibleName("В очередь" if show_followups else "Отправить сообщение")
-        self.send_btn.setToolTip(self.queue_btn.toolTip() if show_followups else "Отправить сообщение")
+        plain_queue = plain and (active or bool(self.current["outbox"]))
+        self.send_btn.setEnabled((not active or can_followup or plain_queue) and not self._logging_in and not self._installing and bool(self.current) and (plain or Path(self.work_dir).is_dir()))
+        self.send_btn.setAccessibleName("В очередь" if show_followups or plain_queue else "Отправить сообщение")
+        self.send_btn.setToolTip(self.queue_btn.toolTip() if show_followups or plain_queue else "Отправить сообщение")
         if plain:
-            self.input.setPlaceholderText("Сообщение. Enter — отправить, Shift+Enter — новая строка")
+            hint = "Enter — после ответа" if active else "Enter — в очередь" if plain_queue else "Enter — отправить"
+            self.input.setPlaceholderText(f"Сообщение. {hint}, Shift+Enter — новая строка")
         elif show_followups:
             self.input.setPlaceholderText("Новое сообщение. Enter — в очередь")
         elif self.provider.currentData() not in IMAGE_PROVIDERS:
@@ -2512,7 +2664,7 @@ class AITab(QWidget):
         self.clarify_btn.setEnabled(can_followup and self.send_btn.isEnabled() and self._run().agent_active)
         self.stop_btn.setEnabled(active)
         self.stop_btn.setVisible(active)
-        self.send_btn.setVisible(not active or show_followups)
+        self.send_btn.setVisible(not active or show_followups or plain_queue)
         if not active:
             self.output.set_activity("", False)
         self.new_btn.setEnabled(not self._logging_in and not self._installing)
@@ -2657,9 +2809,13 @@ class AITab(QWidget):
     def _stop(self):
         if self._is_plain_chat():
             run = self._run()
-            if run.text_api and run.text_api.busy:
-                run.text_api.cancel()
+            if run.text_api:
                 self._finish_plain_text("stopped")
+            elif run.text_next is not None:
+                self._pause_plain_queue(run)
+                self._save()
+                self._controls(False)
+                self._render()
             return
         self._stopped = True
         self._controls(self._task_busy() or bool(self._pending))
@@ -3278,10 +3434,18 @@ class AITab(QWidget):
             sent = context_messages(chat["messages"], self._context_answer_count())
             included = {message["id"] for message in sent}
             first = sent[0]["id"] if sent else None
-            self.output.set_messages([
+            messages = [
                 dict(message, text_chat=True, in_context=message["id"] in included,
                      context_start=message["id"] == first) for message in chat["messages"]
-            ], scroll_to_end=scroll_to_end, text_chat=True)
+            ]
+            for request_id, entry in chat["outbox"].items():
+                selection = entry.get("selection", {})
+                profile = next((profile for profile in self.store.profiles
+                                if profile["id"] == selection.get("profile_id")), None)
+                target = " · ".join(part for part in (profile["name"] if profile else "", selection.get("model")) if part)
+                messages.append({"id": request_id, "role": "user", "text": entry["text"], "status": entry["status"],
+                                 "text_chat": True, "queue_target": target})
+            self.output.set_messages(messages, scroll_to_end=scroll_to_end, text_chat=True)
             return
         pending = [(request_id, text, "steering") for request_id, text in run.steering.items()]
         if run.redirect:
@@ -3576,6 +3740,8 @@ class AITab(QWidget):
         for run in runs:
             if run.text_api:
                 run.text_api.cancel()
+            if run.chat and run.chat.get("mode") == "text":
+                self._pause_plain_queue(run)
             for child in run.agent_requests.values():
                 request, child.agent_parent_request = child.agent_parent_request, None
                 if request:

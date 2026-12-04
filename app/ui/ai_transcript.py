@@ -232,7 +232,9 @@ class TranscriptRow(QFrame):
 
     def _show_followup_actions(self, message):
         status = message.get("status")
-        if status not in ("restored", "unknown", "rejected"):
+        plain = message.get("text_chat")
+        editable_queue = plain and status == "queued"
+        if status not in ("restored", "unknown", "rejected") and not editable_queue:
             if self._followup_actions:
                 self._followup_actions.hide()
             return
@@ -243,15 +245,23 @@ class TranscriptRow(QFrame):
             layout = QHBoxLayout(self._followup_actions)
             layout.setContentsMargins(0, 0, 0, 0)
             request_id = message["id"]
-            for action, title in (("send", "Отправить"), ("edit", "Изменить"), ("remove", "Убрать")):
+            actions = [("send", "Отправить"), ("edit", "Изменить"), ("remove", "Убрать")]
+            if plain:
+                actions.append(("rebind", "С текущим аккаунтом"))
+            for action, title in actions:
                 button = QPushButton(title)
                 button.clicked.connect(lambda _checked=False, action=action: self.followup_action.emit(request_id, action))
                 layout.addWidget(button)
                 if action == "send":
                     self._retry_followup = button
+                elif action == "rebind":
+                    self._rebind_followup = button
             layout.addStretch(1)
             self.layout().addWidget(self._followup_actions)
         self._retry_followup.setText("Повторить" if status == "unknown" else "Отправить")
+        self._retry_followup.setVisible(not editable_queue)
+        if plain:
+            self._rebind_followup.setVisible(not editable_queue)
         self._followup_actions.show()
 
     def update_message(self, message):
@@ -284,6 +294,13 @@ class TranscriptRow(QFrame):
                 "unknown": ("Доставка неизвестна", "При повторе агент может получить этот запрос ещё раз"),
                 "rejected": ("Не доставлено", "Можно отправить сообщение вручную"),
             }.get(status, ("", ""))
+            if message.get("text_chat"):
+                tip = {
+                    "queued": "Вопрос отправится после успешного ответа модели",
+                    "sending": "Ожидает ответа API",
+                    "unknown": "При повторе API может обработать запрос ещё раз",
+                }.get(status, tip)
+                tip = "\n".join(part for part in (tip, message.get("queue_target")) if part)
             self.header.setText(f"Вы · {label}" if label else "Вы")
             self.header.setToolTip(tip)
             self._show_followup_actions(message)

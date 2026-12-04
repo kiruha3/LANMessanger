@@ -207,9 +207,12 @@ class AIStore:
                     self.config[name] = fallback
         return profile
 
-    def profile_root(self):
-        root = self.root if self.active_profile == "default" else self.root / "profiles" / self.active_profile
-        root.mkdir(parents=True, exist_ok=True)
+    def profile_root(self, profile_id=None):
+        root = self.root
+        if (profile_id or self.active_profile) != "default":
+            root = root / "profiles" / (profile_id or self.active_profile)
+        if profile_id is None:
+            root.mkdir(parents=True, exist_ok=True)
         return root
 
     def select_profile(self, profile_id):
