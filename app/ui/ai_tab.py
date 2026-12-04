@@ -22,6 +22,7 @@ from ..core.ai import (AIStore, JsonLines, KeyVault, PiProcess, PROVIDERS, THINK
 from ..core.history import base_dir
 from ..core.ai_timeline import Timeline, keep_message_statuses, message_text, restore_messages
 from ..core.ai_plugins import PLUGINS, disabled_plugins, disabled_tools
+from ..core.ai_mcp import FILES_AGENT_TOOL, McpStdioClient, load_files_plugin
 from ..core.ai_catalog import APIModelCatalog
 from ..core.ai_text import DEFAULT_CONTEXT_ANSWERS, TextCompletion, chat_endpoint, context_messages
 from ..core.ai_images import (CLOUDFLARE_MODEL, HORDE_MODEL, HORDE_URL, IMAGE_PROVIDERS, ImageGenerator,
@@ -153,6 +154,7 @@ def settings_icon():
 
 class AITab(QWidget):
     open_plugin_catalog = pyqtSignal()
+    files_changed = pyqtSignal()
 
     @property
     def current(self):
@@ -213,7 +215,8 @@ class AITab(QWidget):
                                draft=chat.get("draft", "") if chat else "", disabled_tools=(), steering={},
                                followups={}, redirect=None, pending_followup=None,
                               using_tools=False, agent_active=False, context_usage=None, text_api=None, text_reply=None,
-                              text_request=None, text_next=None, text_can_continue=True)
+                              text_request=None, text_next=None, text_selection=None, text_can_continue=True,
+                              files_grant=None, files_calls={})
         run.attachments = []
         run.sent_images = []
         for signal, handler in ((run.rpc.received, self._event), (run.rpc.error, self._error),
@@ -309,6 +312,8 @@ class AITab(QWidget):
         self._selected_run = self._make_run(None)
         self.work_dir = str(Path(work_dir or application_folder()).resolve())
         self.store = None
+        self.files_mcp = McpStdioClient(self)
+        self.files_mcp.changed.connect(self.files_changed.emit)
         self.current = None
         self._pending = None
         self.timeline = None
@@ -816,6 +821,9 @@ class AITab(QWidget):
             detail.setWordWrap(True)
             entry.addWidget(detail)
             layout.addWidget(card)
+        self.files_toggle = Switch("Files · список файлов")
+        self.files_toggle.toggled.connect(self._set_files_enabled)
+        layout.addWidget(self.files_toggle)
         layout.addStretch(1)
         catalog = QPushButton("Открыть каталог")
         catalog.clicked.connect(self.open_plugin_catalog.emit)
@@ -927,7 +935,134 @@ class AITab(QWidget):
             prior = toggle.blockSignals(True)
             toggle.setChecked(plugin_id not in disabled)
             toggle.blockSignals(prior)
-        self.tools_btn.setText(f"Инструменты {len(PLUGINS) - len(disabled)}")
+        available = bool(self.store and self.store.files_plugin and self.current
+                         and not self._is_plain_chat() and "read" in self.current.get("capabilities", ()))
+        files_enabled = bool(available and self._files_grant(self.current))
+        previous = self.files_toggle.blockSignals(True)
+        self.files_toggle.setEnabled(available)
+        self.files_toggle.setChecked(files_enabled)
+        self.files_toggle.setToolTip("Доступ к списку файлов в папке из каталога «Плагины»." if available else
+                                     "Подключите Files в каталоге и используйте агентский чат с правом чтения.")
+        self.files_toggle.blockSignals(previous)
+        self.tools_btn.setText(f"Инструменты {len(PLUGINS) - len(disabled) + int(files_enabled)}")
+
+    def connect_files(self, approval):
+        if not self.store or self._closed:
+            raise ValueError("Хранилище ИИ недоступно.")
+        if load_files_plugin(approval.package, approval.folder) != approval:
+            raise ValueError("Команда или файлы пакета изменились. Проверьте подключение заново.")
+        previous = self.store.files_plugin
+        unchanged = previous.get("fingerprint") == approval.fingerprint
+        self.store.files_plugin = {"package": approval.package, "folder": approval.folder,
+                                   "fingerprint": approval.fingerprint,
+                                   "grant": previous.get("grant") if unchanged else str(uuid.uuid4())}
+        if not self._save():
+            self.store.files_plugin = previous
+            raise ValueError("Не удалось сохранить разрешение на подключение Files.")
+        self._sync_chat_tools()
+        self.files_mcp.connect_plugin(approval)
+
+    def approved_files(self):
+        if not self.store or not self.store.files_plugin:
+            raise ValueError("Подключите Files на вкладке «Плагины».")
+        settings = self.store.files_plugin
+        approved = load_files_plugin(settings["package"], settings["folder"])
+        if approved.fingerprint != settings["fingerprint"]:
+            raise ValueError("Настройки запуска Files изменились. Подтвердите подключение в каталоге заново.")
+        return approved
+
+    def disconnect_files(self):
+        if not self.store:
+            return
+        self.store.files_plugin = {}
+        for chat in self.store.chats:
+            chat.pop("files_enabled", None)
+        saved = self._save()
+        self.files_mcp.close("Не удалось сохранить отключение. Повторите действие." if not saved else "")
+        self._sync_chat_tools()
+
+    def _set_files_enabled(self, enabled):
+        if not self.current or self._is_plain_chat() or not self.store.files_plugin:
+            self._sync_chat_tools()
+            return
+        if enabled and "read" not in self.current.get("capabilities", ()):
+            self._sync_chat_tools()
+            return
+        previous = self.current.get("files_enabled", "")
+        self.current["files_enabled"] = self.store.files_plugin["grant"] if enabled else ""
+        if not self._save():
+            self.current["files_enabled"] = previous
+        elif not enabled:
+            self.files_mcp.cancel_owner(self.current["id"])
+        self._sync_chat_tools()
+
+    def _files_grant(self, chat):
+        grant = self.store.files_plugin.get("grant")
+        if (grant and chat.get("mode") != "text" and chat.get("files_enabled") == grant
+                and "read" in chat.get("capabilities", ())):
+            return grant
+        return None
+
+    def _reply_files_request(self, run, request_id, result):
+        if self._closed or not run.rpc.ready:
+            return
+        redacted = {key: run.rpc.redact(value) for key, value in result.items()}
+        try:
+            run.rpc.command({"type": "extension_ui_response", "id": request_id,
+                             "value": json.dumps(redacted, ensure_ascii=False)})
+        except RuntimeError:
+            pass
+
+    def _files_request(self, run, event):
+        request_id = event.get("id")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        if (run.stopped or not run.rpc.busy or not run.files_grant
+                or run.files_grant != self._files_grant(run.chat)):
+            self._reply_files_request(run, request_id, {"error": "Files недоступен в этом чате."})
+            return
+        try:
+            raw = event.get("placeholder", "")
+            if not isinstance(raw, str) or len(raw) > 16000:
+                raise ValueError()
+            payload = json.loads(raw)
+            call_id = payload.get("tool_call_id")
+            arguments = payload.get("arguments")
+            if (not isinstance(call_id, str) or not call_id or len(call_id) > 256
+                    or payload.get("name") != FILES_AGENT_TOOL or not isinstance(arguments, dict)
+                    or set(arguments) != {"path"}):
+                raise ValueError()
+        except (AttributeError, ValueError, RecursionError):
+            self._reply_files_request(run, request_id, {"error": "Некорректный запрос Files."})
+            return
+        previous = run.files_calls.get(call_id)
+        if previous is not None:
+            if request_id not in previous["requests"]:
+                previous["requests"].add(request_id)
+                if previous["result"] is not None:
+                    self._reply_files_request(run, request_id, previous["result"])
+            return
+        if len(run.files_calls) >= 128:
+            self._reply_files_request(run, request_id, {"error": "Слишком много вызовов Files за один запрос."})
+            return
+        try:
+            approval = self.approved_files()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._reply_files_request(run, request_id, {"error": str(exc)})
+            return
+        call = run.files_calls[call_id] = {"requests": {request_id}, "result": None}
+        grant = run.files_grant
+
+        def finish(result):
+            if run.files_calls.get(call_id) is not call:
+                return
+            if run.stopped or grant != self._files_grant(run.chat):
+                result = {"error": "Вызов Files отменён."}
+            call["result"] = result
+            for pending_id in call["requests"]:
+                self._reply_files_request(run, pending_id, result)
+
+        self.files_mcp.list_directory(approval, arguments["path"], run.chat["id"], finish)
 
     def _set_chat_plugin(self, plugin_id, enabled):
         if not self.current:
@@ -2133,12 +2268,16 @@ class AITab(QWidget):
         run = self._run()
         config = run.config
         excluded = disabled_tools(self.current)
-        if self.rpc.ready and run.disabled_tools != excluded:
+        files_grant = self._files_grant(self.current)
+        if files_grant:
+            self.approved_files()
+        replace_files = self.rpc.ready and run.files_grant != files_grant
+        if self.rpc.ready and run.disabled_tools != excluded and not replace_files:
             self.rpc.shutdown()
         run.disabled_tools = excluded
         if run.timeline is None:
             run.timeline = Timeline(self.current["messages"], self.rpc.redact)
-        if self.rpc.ready:
+        if self.rpc.ready and not replace_files:
             if recovered_id:
                 self._start_followup(recovered_id, text)
             else:
@@ -2157,6 +2296,7 @@ class AITab(QWidget):
              for p in run.image_connections], ensure_ascii=False)
         env["LANMESSENGER_AGENT_DEPTH"] = str(run.agent_depth)
         env["LANMESSENGER_DISABLED_TOOLS"] = json.dumps(excluded)
+        env["LANMESSENGER_FILES_TOOL"] = "1" if files_grant else ""
         args += ["--mode", "rpc", "--provider", config["provider"], "--model", config["model"],
                  "--session", self.current["session"], "--no-extensions", "--no-prompt-templates"]
         if config["thinking"] != "auto":
@@ -2171,7 +2311,11 @@ class AITab(QWidget):
             self.status.hide()
         self._controls(True)
         self._set_activity("Запуск локального агента…", True)
-        self.rpc.start(program, args, folder, env)
+        run.files_grant = files_grant
+        if replace_files:
+            self.rpc.replace_idle(program, args, folder, env)
+        else:
+            self.rpc.start(program, args, folder, env)
 
     def _ready_changed(self, ready):
         if ready and self._pending:
@@ -2190,6 +2334,7 @@ class AITab(QWidget):
 
     def _begin_task(self, text, image=False, followup_id=None):
         self._stopped = False
+        self._run().files_calls.clear()
         self._task_error = ""
         self._run().using_tools = False
         self._run().agent_active = False
@@ -2818,6 +2963,8 @@ class AITab(QWidget):
                 self._render()
             return
         self._stopped = True
+        if self.current:
+            self.files_mcp.cancel_owner(self.current["id"])
         self._controls(self._task_busy() or bool(self._pending))
         self._cancel_agent_requests()
         self._cancel_image_catalogs()
@@ -2946,6 +3093,9 @@ class AITab(QWidget):
         if not self.current:
             return
         run = self._run()
+        if kind == "extension_ui_request" and event.get("method") == "input" and event.get("title") == "lanmessenger.mcp_call":
+            self._files_request(run, event)
+            return
         if kind in ("agent_start", "agent_end"):
             run.agent_active = kind == "agent_start"
             if run.agent_active:
@@ -3112,9 +3262,17 @@ class AITab(QWidget):
         followups = self._run().followups
         if outcome == "completed" and followups:
             request_id = next(iter(followups))
-            self._start_followup(request_id, followups[request_id])
+            if self._run().files_grant != self._files_grant(self.current):
+                try:
+                    self._start_text_run(followups[request_id], request_id)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._error(str(exc))
+            else:
+                self._start_followup(request_id, followups[request_id])
 
     def _finish_text_run(self, outcome):
+        self._run().files_calls.clear()
+        self.files_mcp.cancel_owner(self.current["id"])
         if outcome == "completed":
             pending = list(self._run().steering.items())
             for request_id in self._run().steering:
@@ -3724,6 +3882,7 @@ class AITab(QWidget):
         self._chat_pulse_timer.stop()
         self._persist_connection()
         self._closed = True
+        self.files_mcp.close()
         self.settings_dialog.close()
         if self.installer and self.installer.isRunning():
             self.installer.cancel()

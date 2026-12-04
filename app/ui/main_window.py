@@ -215,7 +215,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(CalendarWindow(engine), "Календарь")
         self.ai_tab = AITab(self)
         self.tabs.addTab(self.ai_tab, "ИИ")
-        self.plugin_catalog = AIPluginCatalog(self)
+        self.plugin_catalog = AIPluginCatalog(self, files_owner=self.ai_tab)
         self.tabs.addTab(self.plugin_catalog, "Плагины")
         self.ai_tab.open_plugin_catalog.connect(lambda: self.tabs.setCurrentWidget(self.plugin_catalog))
         self.plugin_catalog.configure.connect(self.ai_tab.open_plugin_settings)

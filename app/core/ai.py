@@ -106,6 +106,7 @@ class AIStore:
         self.config = default_config()
         self.chats = []
         self.agent_links = {}
+        self.files_plugin = {}
         self.audit = []
         self.profiles = []
         self.active_profile = "default"
@@ -160,6 +161,10 @@ class AIStore:
                             link["status"] = "interrupted"
                         self.agent_links[link["id"]] = link
                 self.audit = data.get("audit", []) if isinstance(data.get("audit", []), list) else []
+                files = data.get("files_plugin")
+                file_fields = ("package", "folder", "fingerprint", "grant")
+                if isinstance(files, dict) and all(isinstance(files.get(key), str) and files[key] for key in file_fields):
+                    self.files_plugin = {key: files[key] for key in file_fields}
                 self.profiles = data.get("profiles", [])
                 self.active_profile = data.get("active_profile", "default")
                 if not isinstance(self.profiles, list):
@@ -332,6 +337,7 @@ class AIStore:
                                          "config": self.config, "chats": self.chats, "profiles": self.profiles,
                                          "audit": self.audit[-1000:],
                                          "agent_links": list(self.agent_links.values()),
+                                         "files_plugin": self.files_plugin,
                                          "active_profile": self.active_profile, "active_chat": self.active_chat}, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, self.path)
 
@@ -487,9 +493,22 @@ class PiProcess(QObject):
         self._deadline.timeout.connect(self._timeout)
         self._stopping = False
         self._abort_request = None
+        self._replacement = None
 
     def start(self, program: str, args: list[str], cwd: str, env: dict):
         self.shutdown()
+        self._launch(program, args, cwd, env)
+
+    def replace_idle(self, program, args, cwd, env):
+        if self.busy or self.process.state() != QProcess.ProcessState.Running:
+            raise RuntimeError("Агент должен быть свободен для смены набора инструментов.")
+        self._replacement = (program, args, cwd, env)
+        self._closing = True
+        self._deadline.stop()
+        self._set_ready(False)
+        self.process.kill()
+
+    def _launch(self, program, args, cwd, env):
         self._closing = False
         self._parser = JsonLines()
         self._stderr = ""
@@ -549,13 +568,18 @@ class PiProcess(QObject):
         return text
 
     def _read(self):
+        chunk = bytes(self.process.readAllStandardOutput())
+        if self._closing:
+            return
         try:
-            records = self._parser.feed(bytes(self.process.readAllStandardOutput()))
+            records = self._parser.feed(chunk)
         except ValueError as exc:
             self.error.emit(str(exc))
             self.shutdown()
             return
         for record in records:
+            if self._closing:
+                return
             kind = record.get("type")
             if kind == "response" and record.get("command") != "steer":
                 command = record.get("command")
@@ -613,6 +637,10 @@ class PiProcess(QObject):
         self._deadline.stop()
         self._set_ready(False)
         self._set_busy(False)
+        replacement, self._replacement = self._replacement, None
+        if replacement is not None:
+            self._launch(*replacement)
+            return
         if not self._closing:
             detail = self.redact(self._stderr.strip())
             self.error.emit(f"Pi завершился (код {code}). {detail}".strip())
@@ -624,6 +652,7 @@ class PiProcess(QObject):
 
     def shutdown(self):
         self._closing = True
+        self._replacement = None
         self._deadline.stop()
         self._abort_request = None
         if self.process.state() != QProcess.ProcessState.NotRunning:

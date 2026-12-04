@@ -26,10 +26,12 @@ TESTS = (
     "test_updates.py",
     "test_tray_icon.py",
     "test_ai_catalog.py",
+    "test_ai_mcp.py",
     "test_ai_images.py",
     "test_ai_timeline.py",
     "test_ai_ui.py",
     "test_ai_pi.py",
+    "test_reconnect_stability.py",
 )
 
 

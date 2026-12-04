@@ -1,7 +1,8 @@
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
+from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
                             QVBoxLayout, QWidget)
 
+from ..core.ai_mcp import FILES_PACKAGE, FILES_TOOL, FILES_VERSION, load_files_plugin
 from ..core.ai_plugins import PLUGINS
 from . import theme
 
@@ -17,8 +18,12 @@ class AIPluginCatalog(QWidget):
     configure = pyqtSignal(str)
     open_chat_tools = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, files_owner=None):
         super().__init__(parent)
+        self.files_owner = files_owner
+        self.entries = dict(PLUGINS)
+        if files_owner is not None:
+            self.entries["files"] = ("Files", "Чтение списка файлов из выбранной папки", "Внешние", (FILES_TOOL,))
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(16)
@@ -32,7 +37,10 @@ class AIPluginCatalog(QWidget):
         nav = QVBoxLayout(navigation)
         nav.addWidget(panel_title("Плагины"))
         self.filters = {}
-        for category in ("Каталог", "Изображения", "Чаты"):
+        categories = ("Каталог", "Изображения", "Чаты")
+        if files_owner is not None:
+            categories += ("Внешние",)
+        for category in categories:
             button = QPushButton(category)
             button.setCheckable(True)
             button.clicked.connect(lambda _checked, current=category: self._filter(current))
@@ -60,7 +68,7 @@ class AIPluginCatalog(QWidget):
         cards_layout = QVBoxLayout(cards)
         cards_layout.setContentsMargins(0, 4, 2, 4)
         self.cards = {}
-        for plugin_id, (title, summary, category, _tools) in PLUGINS.items():
+        for plugin_id, (title, summary, category, _tools) in self.entries.items():
             card = QFrame()
             card.setProperty("pluginPanel", True)
             card_layout = QVBoxLayout(card)
@@ -70,7 +78,7 @@ class AIPluginCatalog(QWidget):
             description.setWordWrap(True)
             card_layout.addWidget(description)
             action_row = QHBoxLayout()
-            badge = QLabel(f"Встроенный · {category}")
+            badge = QLabel("Внешний · MCP" if plugin_id == "files" else f"Встроенный · {category}")
             badge.setWordWrap(True)
             action_row.addWidget(badge, 1)
             action = QPushButton("Подробнее")
@@ -102,6 +110,30 @@ class AIPluginCatalog(QWidget):
         self.settings_button = QPushButton("Аккаунт и модель")
         self.settings_button.clicked.connect(lambda: self.configure.emit(self.selected))
         detail_layout.addWidget(self.settings_button)
+        if files_owner is not None:
+            self.files_panel = QWidget()
+            files_layout = QVBoxLayout(self.files_panel)
+            files_layout.setContentsMargins(0, 0, 0, 0)
+            self.files_status = QLabel()
+            self.files_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.files_status.setWordWrap(True)
+            files_layout.addWidget(self.files_status)
+            self.files_package_btn = QPushButton("Выбрать пакет…")
+            self.files_package_btn.clicked.connect(lambda: self._choose_files_directory("package"))
+            files_layout.addWidget(self.files_package_btn)
+            self.files_folder_btn = QPushButton("Выбрать папку…")
+            self.files_folder_btn.clicked.connect(lambda: self._choose_files_directory("folder"))
+            files_layout.addWidget(self.files_folder_btn)
+            self.files_review_btn = QPushButton("Подключить…")
+            self.files_review_btn.clicked.connect(self._review_files)
+            files_layout.addWidget(self.files_review_btn)
+            self.files_disconnect_btn = QPushButton("Отключить")
+            self.files_disconnect_btn.clicked.connect(files_owner.disconnect_files)
+            files_layout.addWidget(self.files_disconnect_btn)
+            detail_layout.addWidget(self.files_panel)
+            self.files_paths = dict(files_owner.store.files_plugin) if files_owner.store else {}
+            self.files_dialog = None
+            files_owner.files_changed.connect(self._refresh_files)
         open_tools = QPushButton("Инструменты текущего чата")
         open_tools.clicked.connect(self.open_chat_tools.emit)
         detail_layout.addWidget(open_tools)
@@ -116,7 +148,7 @@ class AIPluginCatalog(QWidget):
         search = self.search.text().strip().casefold()
         found = False
         for plugin_id, card in self.cards.items():
-            title, summary, group, _tools = PLUGINS[plugin_id]
+            title, summary, group, _tools = self.entries[plugin_id]
             visible = (category in ("Каталог", group) and search in f"{title} {summary} {group}".casefold())
             card.setVisible(visible)
             found |= visible
@@ -124,9 +156,81 @@ class AIPluginCatalog(QWidget):
 
     def _select(self, plugin_id):
         self.selected = plugin_id
-        title, summary, _group, _tools = PLUGINS[plugin_id]
+        title, summary, _group, _tools = self.entries[plugin_id]
         self.detail_title.setText(title)
         hint = ("Аккаунт и модель задаются для текущего текстового подключения. Ручная генерация работает отдельно."
                 if plugin_id == "images" else "Агент обращается к другим чатам только по вашему запросу.")
+        if plugin_id == "files":
+            hint = f"{FILES_PACKAGE}@{FILES_VERSION}\nMCP через stdio. Доступный инструмент — {FILES_TOOL}."
         self.detail_text.setText(f"{summary}.\n\n{hint}")
         self.settings_button.setVisible(plugin_id == "images")
+        if self.files_owner is not None:
+            self.files_panel.setVisible(plugin_id == "files")
+            if plugin_id == "files":
+                self._refresh_files()
+
+    def _choose_files_directory(self, part):
+        title = "Папка установленного пакета Files" if part == "package" else "Папка, доступная Files"
+        path = QFileDialog.getExistingDirectory(self, title, self.files_paths.get(part, ""))
+        if path:
+            self.files_paths[part] = path
+            self._refresh_files()
+
+    def _refresh_files(self):
+        owner = self.files_owner
+        client = owner.files_mcp
+        settings = owner.store.files_plugin if owner.store else {}
+        self.files_package_btn.setToolTip(self.files_paths.get("package", "Папка с package.json пакета Files"))
+        self.files_folder_btn.setToolTip(self.files_paths.get("folder", "Папка для просмотра"))
+        state = {"offline": "Сервер отключён", "connecting": "Подключается…", "ready": "Подключён",
+                 "error": client.detail}[client.status]
+        if settings and client.status == "offline":
+            state = "Подключение разрешено. Сервер запустится при вызове."
+        if client.tools:
+            state += f" · {len(client.tools)} инструментов"
+        self.files_status.setText(state)
+        self.files_status.setToolTip(", ".join(client.tools))
+        self.files_review_btn.setEnabled(bool(owner.store and self.files_paths.get("package")
+                                              and self.files_paths.get("folder") and client.status != "connecting"))
+        self.files_disconnect_btn.setEnabled(bool(settings or client.status == "error"))
+
+    def _review_files(self):
+        if self.files_dialog is not None:
+            self.files_dialog.raise_()
+            return
+        try:
+            approval = load_files_plugin(self.files_paths["package"], self.files_paths["folder"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.files_status.setText(f"Не удалось проверить Files. {exc}")
+            return
+        dialog = self.files_dialog = QDialog(self)
+        dialog.setWindowTitle("Подключение Files")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        detail = QLabel(f"Node.js запустит внешний MCP-сервер. Агент получает список файлов из выбранной папки.\n\n"
+                        f"Программа: {approval.program}\nПакет: {approval.entry}\nПапка: {approval.folder}")
+        detail.setTextFormat(Qt.TextFormat.PlainText)
+        detail.setWordWrap(True)
+        detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(detail)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        allow = buttons.addButton("Разрешить подключение", QDialogButtonBox.ButtonRole.AcceptRole)
+        layout.addWidget(buttons)
+        buttons.rejected.connect(dialog.reject)
+
+        def connect_files():
+            try:
+                self.files_owner.connect_files(approval)
+            except (OSError, ValueError, RuntimeError) as exc:
+                detail.setText(f"Не удалось подключить Files. {exc}")
+                allow.setEnabled(False)
+            else:
+                dialog.accept()
+
+        buttons.accepted.connect(connect_files)
+        dialog.finished.connect(self._close_files_review)
+        dialog.show()
+
+    def _close_files_review(self):
+        dialog, self.files_dialog = self.files_dialog, None
+        dialog.deleteLater()

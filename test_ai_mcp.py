@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtCore import QCoreApplication, QProcess
 
 from app.core.ai_mcp import FilesPlugin, McpStdioClient, load_files_plugin
 
@@ -21,6 +21,12 @@ def wait_for(predicate, timeout=7):
             return
         time.sleep(.01)
     raise AssertionError("MCP did not reach expected state")
+
+
+def close_client(client):
+    client.close()
+    wait_for(lambda: all(process.state() == QProcess.ProcessState.NotRunning
+                         for process in client.findChildren(QProcess)))
 
 
 FIXTURE = '''
@@ -68,8 +74,7 @@ class McpStdioTests(unittest.TestCase):
                 wait_for(lambda: len(replies) == 2)
                 self.assertEqual(replies[1], {"text": "Файл: marker.txt"})
             finally:
-                client.close()
-                APP.processEvents()
+                close_client(client)
 
     @unittest.skipUnless(os.environ.get("LANMESSENGER_TEST_FILES_MCP"), "real external Files package not configured")
     def test_real_files_package_reports_the_granted_folder(self):
@@ -84,5 +89,8 @@ class McpStdioTests(unittest.TestCase):
                 self.assertEqual(client.status, "ready", client.detail)
                 self.assertIn("control.txt", results[0].get("text", ""))
             finally:
-                client.close()
-                APP.processEvents()
+                close_client(client)
+
+
+if __name__ == "__main__":
+    unittest.main()

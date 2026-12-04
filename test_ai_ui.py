@@ -30,6 +30,106 @@ def wait_for(predicate, timeout=5):
 
 
 class AITabTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("LANMESSENGER_TEST_FILES_MCP"), "real external Files package not configured")
+    def test_external_files_is_approved_then_used_only_by_the_enabled_agent_chat(self):
+        from app.core.ai import rpc_command
+        from app.core.ai_mcp import FILES_AGENT_TOOL
+        from app.ui.ai_plugins import AIPluginCatalog
+        from test_ai_pi import LocalAPI
+
+        self.assertTrue(rpc_command())
+        with (tempfile.TemporaryDirectory() as root,
+              ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI) as server):
+            directory = Path(root, "allowed")
+            directory.mkdir()
+            (directory / "mcp-visible.txt").write_text("Fixture", encoding="utf-8")
+            server.requests = []
+
+            def tools(payload, _number):
+                names = {tool["function"]["name"] for tool in payload.get("tools", [])}
+                if FILES_AGENT_TOOL in names and not any(message["role"] == "tool" for message in payload["messages"]):
+                    return [{"index": 0, "id": "call_files", "type": "function", "function": {
+                        "name": FILES_AGENT_TOOL, "arguments": json.dumps({"path": "."})}}]
+                return None
+
+            server.tool_plan = tools
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            tab = AITab(data_dir=root, work_dir=root)
+            catalog = AIPluginCatalog(files_owner=tab)
+            catalog.show()
+            tab.show()
+            reopened = None
+            try:
+                catalog._select("files")
+                catalog.files_paths.update(package=os.environ["LANMESSENGER_TEST_FILES_MCP"], folder=str(directory))
+                catalog._refresh_files()
+                catalog.files_review_btn.click()
+                self.assertIsNotNone(catalog.files_dialog)
+                self.assertEqual(tab.files_mcp.status, "offline")
+                catalog.files_dialog.reject()
+                self.assertEqual(tab.store.files_plugin, {})
+                catalog.files_review_btn.click()
+                button = next(button for button in catalog.files_dialog.findChildren(QPushButton)
+                              if button.text() == "Разрешить подключение")
+                button.click()
+                wait_for(lambda: tab.files_mcp.status == "ready", timeout=10)
+                self.assertIn("list_directory", catalog.files_status.toolTip())
+                tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
+                tab.key.setText("files-only-test-key")
+                tab.model.setEditText("test-model")
+                first = tab.current
+                tab.files_toggle.click()
+                self.assertTrue(tab.files_toggle.isChecked())
+                tab.input.setPlainText("Покажи список файлов разрешённой папки")
+                tab.send_btn.click()
+                wait_for(lambda: first.get("outcome") in ("completed", "failed"), timeout=30)
+                self.assertEqual(first["outcome"], "completed", first.get("last_error"))
+                self.assertGreaterEqual(len(server.requests), 2)
+                self.assertTrue(any("mcp-visible.txt" in str(message["content"]) for message in server.requests[1]["messages"]
+                                    if message["role"] == "tool"))
+                rows = [message for message in first["messages"] if message.get("role") == "tool"]
+                self.assertEqual(len(rows), 1)
+                self.assertIn("mcp-visible.txt", rows[0]["result"])
+
+                tab.agent_btn.click()
+                second = tab.current
+                self.assertFalse(tab.files_toggle.isChecked())
+                tab.input.setPlainText("Ответь во втором чате")
+                tab.send_btn.click()
+                wait_for(lambda: second.get("outcome") in ("completed", "failed"), timeout=30)
+                self.assertEqual(second["outcome"], "completed", second.get("last_error"))
+                self.assertNotIn(FILES_AGENT_TOOL, [tool["function"]["name"] for tool in server.requests[-1]["tools"]])
+                self.assertFalse(any(message.get("role") == "tool" for message in second["messages"]))
+                tab.files_toggle.click()
+                tab.input.setPlainText("Теперь покажи список файлов")
+                last_request = len(server.requests)
+                tab.send_btn.click()
+                wait_for(lambda: len(server.requests) >= last_request + 2 and second.get("outcome") == "completed",
+                         timeout=30)
+                self.assertIn(FILES_AGENT_TOOL, [tool["function"]["name"] for tool in server.requests[last_request]["tools"]])
+                self.assertTrue(any("mcp-visible.txt" in row.get("result", "") for row in second["messages"]))
+                tab.files_toggle.click()
+                self.assertFalse(tab.files_toggle.isChecked())
+                tab._open_ai_chat(first["id"])
+                tab.shutdown(); tab.close()
+                reopened = AITab(data_dir=root, work_dir=root)
+                self.assertEqual(reopened.current["id"], first["id"])
+                self.assertTrue(reopened.files_toggle.isChecked())
+                self.assertEqual(reopened.files_mcp.status, "offline")
+                reopened._open_ai_chat(second["id"])
+                self.assertFalse(reopened.files_toggle.isChecked())
+                reopened.disconnect_files()
+                self.assertEqual(reopened.store.files_plugin, {})
+                self.assertFalse(reopened.files_toggle.isEnabled())
+            finally:
+                if reopened:
+                    reopened.shutdown(); reopened.close()
+                catalog.close()
+                tab.shutdown(); tab.close()
+                server.shutdown(); worker.join()
+
     def test_api_queue_edits_waiting_questions_and_sends_in_order_from_their_chat(self):
         calls = []
         release_first = threading.Event()

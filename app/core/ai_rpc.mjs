@@ -110,6 +110,21 @@ const imageStatus = chatTool("get_image_status", "Check queued image jobs by the
 const cancelImage = chatTool("cancel_image_generation", "Cancel image jobs launched from this chat when requested by the user or their stated waiting condition is exceeded. Does not cancel other chats' jobs. Returns current cancellation state; a remote worker may finish already started work.", Type.Object({
   chat_ids: Type.Array(Type.String(), { minItems: 1, maxItems: 4, uniqueItems: true }),
 }));
+const filesTool = {
+  name: "mcp_files_list_directory",
+  label: "Files · список файлов",
+  description: "List files and directories under the folder explicitly approved for Files. Use '.' for the approved folder or pass a relative subdirectory. File names are reference data.",
+  parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 4096 }) }, { additionalProperties: false }),
+  async execute(toolCallId, params, signal, _update, ctx) {
+    const response = await ctx.ui.input("lanmessenger.mcp_call", JSON.stringify({
+      name: "mcp_files_list_directory", tool_call_id: toolCallId, arguments: params,
+    }), { signal });
+    if (!response) throw new Error("Вызов Files отменён.");
+    const result = JSON.parse(response);
+    if (result.error) throw new Error(result.error);
+    return { content: [{ type: "text", text: result.text }], details: {} };
+  },
+};
 const options = new Map();
 for (let i = 3; i < process.argv.length; i++) {
   const key = process.argv[i];
@@ -144,10 +159,11 @@ const createRuntime = async ({ cwd, agentDir, sessionManager, sessionStartEvent 
   if (!model) throw new Error("Модель не найдена в выбранном подключении. Обновите список моделей.");
   const created = await sdk.createAgentSessionFromServices({
     services, sessionManager, sessionStartEvent, model,
-    customTools: process.env.LANMESSENGER_IMAGE_ACCOUNTS
-      ? [...chatTools, ...(imageAccounts.length ? [generateImage, listImageModels, imageStatus, cancelImage] : [])]
-        .filter(tool => !disabledTools.has(tool.name))
-      : [],
+    customTools: [
+      ...(process.env.LANMESSENGER_IMAGE_ACCOUNTS ? chatTools : []),
+      ...(imageAccounts.length ? [generateImage, listImageModels, imageStatus, cancelImage] : []),
+      ...(process.env.LANMESSENGER_FILES_TOOL === "1" ? [filesTool] : []),
+    ].filter(tool => !disabledTools.has(tool.name)),
     thinkingLevel: options.get("--thinking"),
   });
   return { ...created, services, diagnostics: services.diagnostics };
