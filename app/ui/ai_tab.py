@@ -312,8 +312,9 @@ class AITab(QWidget):
         self._selected_run = self._make_run(None)
         self.work_dir = str(Path(work_dir or application_folder()).resolve())
         self.store = None
+        self._files_pending = None
         self.files_mcp = McpStdioClient(self)
-        self.files_mcp.changed.connect(self.files_changed.emit)
+        self.files_mcp.changed.connect(self._files_connection_changed)
         self.current = None
         self._pending = None
         self.timeline = None
@@ -935,10 +936,11 @@ class AITab(QWidget):
             prior = toggle.blockSignals(True)
             toggle.setChecked(plugin_id not in disabled)
             toggle.blockSignals(prior)
-        available = bool(self.store and self.store.files_plugin and self.current
-                         and not self._is_plain_chat() and "read" in self.current.get("capabilities", ()))
+        listed = bool(self.store and self.store.files_plugin and self.current and not self._is_plain_chat())
+        available = bool(listed and "read" in self.current.get("capabilities", ()))
         files_enabled = bool(available and self._files_grant(self.current))
         previous = self.files_toggle.blockSignals(True)
+        self.files_toggle.setVisible(listed)
         self.files_toggle.setEnabled(available)
         self.files_toggle.setChecked(files_enabled)
         self.files_toggle.setToolTip("Доступ к списку файлов в папке из каталога «Плагины»." if available else
@@ -949,22 +951,35 @@ class AITab(QWidget):
     def connect_files(self, approval):
         if not self.store or self._closed:
             raise ValueError("Хранилище ИИ недоступно.")
+        if self._files_pending is not None:
+            raise ValueError("Дождитесь проверки подключения Files.")
         if load_files_plugin(approval.package, approval.folder) != approval:
             raise ValueError("Команда или файлы пакета изменились. Проверьте подключение заново.")
-        previous = self.store.files_plugin
-        unchanged = previous.get("fingerprint") == approval.fingerprint
-        self.store.files_plugin = {"package": approval.package, "folder": approval.folder,
-                                   "fingerprint": approval.fingerprint,
-                                   "grant": previous.get("grant") if unchanged else str(uuid.uuid4())}
-        if not self._save():
-            self.store.files_plugin = previous
-            raise ValueError("Не удалось сохранить разрешение на подключение Files.")
-        self._sync_chat_tools()
+        if self.store.files_plugin.get("fingerprint") != approval.fingerprint:
+            self._files_pending = approval
         self.files_mcp.connect_plugin(approval)
+
+    def _files_connection_changed(self):
+        if self._closed:
+            return
+        if self._files_pending is not None and self.files_mcp.status in ("ready", "error"):
+            approval, self._files_pending = self._files_pending, None
+            if self.files_mcp.status == "ready":
+                previous = self.store.files_plugin
+                self.store.files_plugin = {"package": approval.package, "folder": approval.folder,
+                                           "fingerprint": approval.fingerprint, "grant": str(uuid.uuid4())}
+                if not self._save():
+                    self.store.files_plugin = previous
+                    self.files_mcp.close("Не удалось сохранить подключение Files.")
+                    return
+        self._sync_chat_tools()
+        self.files_changed.emit()
 
     def approved_files(self):
         if not self.store or not self.store.files_plugin:
             raise ValueError("Подключите Files на вкладке «Плагины».")
+        if self._files_pending is not None:
+            raise ValueError("Дождитесь проверки нового подключения Files.")
         settings = self.store.files_plugin
         approved = load_files_plugin(settings["package"], settings["folder"])
         if approved.fingerprint != settings["fingerprint"]:
@@ -973,13 +988,15 @@ class AITab(QWidget):
 
     def disconnect_files(self):
         if not self.store:
-            return
+            return False
+        self._files_pending = None
         self.store.files_plugin = {}
         for chat in self.store.chats:
             chat.pop("files_enabled", None)
         saved = self._save()
         self.files_mcp.close("Не удалось сохранить отключение. Повторите действие." if not saved else "")
         self._sync_chat_tools()
+        return saved
 
     def _set_files_enabled(self, enabled):
         if not self.current or self._is_plain_chat() or not self.store.files_plugin:

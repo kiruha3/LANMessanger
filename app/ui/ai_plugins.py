@@ -21,6 +21,8 @@ class AIPluginCatalog(QWidget):
     def __init__(self, parent=None, files_owner=None):
         super().__init__(parent)
         self.files_owner = files_owner
+        self.selected = None
+        self._adding_files = False
         self.entries = dict(PLUGINS)
         if files_owner is not None:
             self.entries["files"] = ("Files", "Чтение списка файлов из выбранной папки", "Внешние", (FILES_TOOL,))
@@ -46,6 +48,10 @@ class AIPluginCatalog(QWidget):
             button.clicked.connect(lambda _checked, current=category: self._filter(current))
             self.filters[category] = button
             nav.addWidget(button)
+        if files_owner is not None:
+            self.add_mcp_btn = QPushButton("Подключить MCP…")
+            self.add_mcp_btn.clicked.connect(self._open_files_setup)
+            nav.addWidget(self.add_mcp_btn)
         nav.addStretch(1)
         nav.addWidget(QLabel(f"Встроено: {len(PLUGINS)}"))
         layout.addWidget(navigation)
@@ -128,7 +134,7 @@ class AIPluginCatalog(QWidget):
             self.files_review_btn.clicked.connect(self._review_files)
             files_layout.addWidget(self.files_review_btn)
             self.files_disconnect_btn = QPushButton("Отключить")
-            self.files_disconnect_btn.clicked.connect(files_owner.disconnect_files)
+            self.files_disconnect_btn.clicked.connect(self._disconnect_files)
             files_layout.addWidget(self.files_disconnect_btn)
             detail_layout.addWidget(self.files_panel)
             self.files_paths = dict(files_owner.store.files_plugin) if files_owner.store else {}
@@ -146,23 +152,39 @@ class AIPluginCatalog(QWidget):
         for label, button in self.filters.items():
             button.setChecked(label == category)
         search = self.search.text().strip().casefold()
+        registered = bool(self.files_owner and self.files_owner.store and self.files_owner.store.files_plugin)
+        if self.files_owner is not None:
+            self.add_mcp_btn.setVisible(not registered)
+            self.add_mcp_btn.setEnabled(bool(self.files_owner.store))
         found = False
         for plugin_id, card in self.cards.items():
             title, summary, group, _tools = self.entries[plugin_id]
-            visible = (category in ("Каталог", group) and search in f"{title} {summary} {group}".casefold())
+            visible = ((plugin_id != "files" or registered) and category in ("Каталог", group)
+                       and search in f"{title} {summary} {group}".casefold())
             card.setVisible(visible)
             found |= visible
+        setup_visible = self._adding_files and category in ("Каталог", "Внешние")
+        if self.selected and self.cards[self.selected].isHidden() and not setup_visible:
+            self._select(None)
+        self.empty.setText("Подключённых внешних плагинов нет" if category == "Внешние" and not registered
+                           else "Ничего не найдено")
         self.empty.setVisible(not found)
 
-    def _select(self, plugin_id):
+    def _open_files_setup(self):
+        self.search.clear()
+        self._filter("Внешние")
+        self._select("files", adding=True)
+
+    def _select(self, plugin_id, adding=False):
+        self._adding_files = adding
         self.selected = plugin_id
-        title, summary, _group, _tools = self.entries[plugin_id]
-        self.detail_title.setText(title)
+        title, summary, _group, _tools = self.entries.get(plugin_id, ("", "", "", ()))
+        self.detail_title.setText("Подключить Files" if adding else title)
         hint = ("Аккаунт и модель задаются для текущего текстового подключения. Ручная генерация работает отдельно."
                 if plugin_id == "images" else "Агент обращается к другим чатам только по вашему запросу.")
         if plugin_id == "files":
             hint = f"{FILES_PACKAGE}@{FILES_VERSION}\nMCP через stdio. Доступный инструмент — {FILES_TOOL}."
-        self.detail_text.setText(f"{summary}.\n\n{hint}")
+        self.detail_text.setText(f"{summary}.\n\n{hint}" if plugin_id else "")
         self.settings_button.setVisible(plugin_id == "images")
         if self.files_owner is not None:
             self.files_panel.setVisible(plugin_id == "files")
@@ -180,6 +202,10 @@ class AIPluginCatalog(QWidget):
         owner = self.files_owner
         client = owner.files_mcp
         settings = owner.store.files_plugin if owner.store else {}
+        if settings and self._adding_files:
+            self._adding_files = False
+            self.detail_title.setText("Files")
+        self._filter(self.category)
         self.files_package_btn.setToolTip(self.files_paths.get("package", "Папка с package.json пакета Files"))
         self.files_folder_btn.setToolTip(self.files_paths.get("folder", "Папка для просмотра"))
         state = {"offline": "Сервер отключён", "connecting": "Подключается…", "ready": "Подключён",
@@ -187,12 +213,20 @@ class AIPluginCatalog(QWidget):
         if settings and client.status == "offline":
             state = "Подключение разрешено. Сервер запустится при вызове."
         if client.tools:
-            state += f" · {len(client.tools)} инструментов"
+            state += f" · инструментов {len(client.tools)}, разрешён 1"
         self.files_status.setText(state)
         self.files_status.setToolTip(", ".join(client.tools))
         self.files_review_btn.setEnabled(bool(owner.store and self.files_paths.get("package")
                                               and self.files_paths.get("folder") and client.status != "connecting"))
-        self.files_disconnect_btn.setEnabled(bool(settings or client.status == "error"))
+        self.files_disconnect_btn.setVisible(bool(settings or client.status in ("connecting", "error")))
+        self.files_disconnect_btn.setText("Отменить подключение" if not settings and client.status == "connecting"
+                                          else "Отключить")
+
+    def _disconnect_files(self):
+        if self.files_owner.disconnect_files():
+            self._select(None)
+        else:
+            self._select("files", adding=True)
 
     def _review_files(self):
         if self.files_dialog is not None:

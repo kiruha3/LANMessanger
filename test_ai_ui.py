@@ -30,6 +30,45 @@ def wait_for(predicate, timeout=5):
 
 
 class AITabTests(unittest.TestCase):
+    def test_files_is_hidden_until_registered_and_stays_hidden_after_connection_failure(self):
+        from app.core.ai_mcp import FilesPlugin
+        from app.ui.ai_plugins import AIPluginCatalog
+
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            catalog = AIPluginCatalog(files_owner=tab)
+            catalog.show()
+            tab.show()
+            tab.show_chat_tools()
+            try:
+                self.assertTrue(catalog.cards["files"].isHidden())
+                self.assertTrue(tab.files_toggle.isHidden())
+                self.assertTrue(catalog.add_mcp_btn.isVisible())
+                catalog.add_mcp_btn.click()
+                self.assertTrue(catalog.files_panel.isVisible())
+                self.assertTrue(catalog.cards["files"].isHidden())
+
+                script = Path(root, "package", "dist", "index.js")
+                script.parent.mkdir(parents=True)
+                script.write_text("raise SystemExit(7)\n", encoding="utf-8")
+                candidate = FilesPlugin(sys.executable, str(script), root, "test-fingerprint")
+                with patch("app.ui.ai_tab.load_files_plugin", return_value=candidate):
+                    tab.connect_files(candidate)
+                self.assertEqual(tab.store.files_plugin, {})
+                wait_for(lambda: tab.files_mcp.status == "error")
+                self.assertTrue(catalog.cards["files"].isHidden())
+                self.assertTrue(tab.files_toggle.isHidden())
+                self.assertIn("MCP", catalog.files_status.text())
+                reopened = AITab(data_dir=root, work_dir=root)
+                try:
+                    self.assertEqual(reopened.store.files_plugin, {})
+                    self.assertTrue(reopened.files_toggle.isHidden())
+                finally:
+                    reopened.shutdown(); reopened.close()
+            finally:
+                catalog.close()
+                tab.shutdown(); tab.close()
+
     @unittest.skipUnless(os.environ.get("LANMESSENGER_TEST_FILES_MCP"), "real external Files package not configured")
     def test_external_files_is_approved_then_used_only_by_the_enabled_agent_chat(self):
         from app.core.ai import rpc_command
@@ -61,7 +100,8 @@ class AITabTests(unittest.TestCase):
             tab.show()
             reopened = None
             try:
-                catalog._select("files")
+                self.assertTrue(catalog.cards["files"].isHidden())
+                catalog.add_mcp_btn.click()
                 catalog.files_paths.update(package=os.environ["LANMESSENGER_TEST_FILES_MCP"], folder=str(directory))
                 catalog._refresh_files()
                 catalog.files_review_btn.click()
@@ -74,6 +114,8 @@ class AITabTests(unittest.TestCase):
                               if button.text() == "Разрешить подключение")
                 button.click()
                 wait_for(lambda: tab.files_mcp.status == "ready", timeout=10)
+                self.assertTrue(catalog.cards["files"].isVisible())
+                self.assertTrue(tab.store.files_plugin)
                 self.assertIn("list_directory", catalog.files_status.toolTip())
                 tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
                 tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
@@ -118,11 +160,22 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(reopened.current["id"], first["id"])
                 self.assertTrue(reopened.files_toggle.isChecked())
                 self.assertEqual(reopened.files_mcp.status, "offline")
-                reopened._open_ai_chat(second["id"])
-                self.assertFalse(reopened.files_toggle.isChecked())
-                reopened.disconnect_files()
-                self.assertEqual(reopened.store.files_plugin, {})
-                self.assertFalse(reopened.files_toggle.isEnabled())
+                reopened_catalog = AIPluginCatalog(files_owner=reopened)
+                reopened_catalog.show()
+                try:
+                    self.assertTrue(reopened_catalog.cards["files"].isVisible())
+                    self.assertTrue(reopened_catalog.add_mcp_btn.isHidden())
+                    reopened._open_ai_chat(second["id"])
+                    self.assertFalse(reopened.files_toggle.isChecked())
+                    reopened_catalog._select("files")
+                    reopened_catalog.files_disconnect_btn.click()
+                    self.assertEqual(reopened.store.files_plugin, {})
+                    self.assertFalse(reopened.files_toggle.isEnabled())
+                    self.assertTrue(reopened.files_toggle.isHidden())
+                    self.assertTrue(reopened_catalog.cards["files"].isHidden())
+                    self.assertTrue(reopened_catalog.add_mcp_btn.isVisible())
+                finally:
+                    reopened_catalog.close()
             finally:
                 if reopened:
                     reopened.shutdown(); reopened.close()
