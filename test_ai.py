@@ -103,6 +103,32 @@ class AIStateTests(unittest.TestCase):
                 AIStore(root)
             self.assertEqual(target.read_text(), "broken")
 
+    def test_plain_outbox_restores_order_destination_and_interrupted_delivery(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = AIStore(root)
+            chat = store.new_chat(root, mode="text")
+            engine_chat = store.new_chat(root)
+            selection = {"profile_id": "default", "provider": "lanmessenger-api", "model": "local-chat",
+                         "endpoint": "http://127.0.0.1:8000/v1", "answers": 0, "requires_key": True}
+            chat["outbox"] = {
+                "first": {"kind": "plain_text", "text": "Одинаковый вопрос", "selection": selection,
+                          "status": "sending", "attempt": "try-1"},
+                "second": {"kind": "plain_text", "text": "Одинаковый вопрос", "selection": selection,
+                           "status": "queued"},
+            }
+            chat["outbox"]["first"] = {**chat["outbox"]["first"], "text": "Исправленный вопрос"}
+            engine_chat["outbox"]["old"] = {"text": "Агенту", "status": "queued"}
+            store.save()
+            reopened = AIStore(root)
+            chats = {item["id"]: item for item in reopened.chats}
+            outbox = chats[chat["id"]]["outbox"]
+            self.assertEqual(list(outbox), ["first", "second"])
+            self.assertEqual(outbox["first"], {**chat["outbox"]["first"], "status": "unknown"})
+            self.assertEqual(outbox["second"], {**chat["outbox"]["second"], "status": "restored"})
+            self.assertEqual(chats[engine_chat["id"]]["outbox"]["old"], {"text": "Агенту", "status": "restored"})
+            reopened.save()
+            self.assertEqual(next(item["outbox"] for item in AIStore(root).chats if item["id"] == chat["id"]), outbox)
+
     @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI")
     def test_saved_key_is_encrypted_and_provider_bound(self):
         with tempfile.TemporaryDirectory() as root:

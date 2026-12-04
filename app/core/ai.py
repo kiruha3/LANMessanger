@@ -243,11 +243,25 @@ class AIStore:
                     continue
                 status = entry.get("status")
                 if status == "rejected":
-                    restored[request_id] = {"text": entry["text"], "status": "rejected"}
+                    restored_status = "rejected"
                 elif status in ("queued", "redirecting", "restored"):
-                    restored[request_id] = {"text": entry["text"], "status": "restored"}
+                    restored_status = "restored"
                 elif status in ("steering", "sending", "unknown"):
-                    restored[request_id] = {"text": entry["text"], "status": "unknown"}
+                    restored_status = "unknown"
+                else:
+                    continue
+                recovered = {"text": entry["text"], "status": restored_status}
+                if chat.get("mode") == "text" and entry.get("kind") == "plain_text":
+                    recovered["kind"] = "plain_text"
+                    selection = entry.get("selection")
+                    if isinstance(selection, dict):
+                        fields = {"profile_id": str, "provider": str, "endpoint": str, "model": str,
+                                  "answers": int, "requires_key": bool}
+                        recovered["selection"] = {key: selection[key] for key, value_type in fields.items()
+                                                  if type(selection.get(key)) is value_type}
+                    if isinstance(entry.get("attempt"), str):
+                        recovered["attempt"] = entry["attempt"]
+                restored[request_id] = recovered
         chat["outbox"] = restored
         if restored:
             chat["messages"][:] = [message for message in chat["messages"] if not (
