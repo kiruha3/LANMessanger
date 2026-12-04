@@ -71,12 +71,13 @@ def application_folder() -> str:
 
 
 class JsonLines:
-    def __init__(self):
+    def __init__(self, limit=32 * 1024 * 1024):
         self.buffer = b""
+        self.limit = limit
 
     def feed(self, data: bytes) -> list[dict]:
         self.buffer += data
-        if len(self.buffer) > 32 * 1024 * 1024:
+        if len(self.buffer) > self.limit:
             raise ValueError("Слишком большой ответ Pi")
         records = []
         while b"\n" in self.buffer:
