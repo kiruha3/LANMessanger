@@ -1224,12 +1224,14 @@ class AITab(QWidget):
             self.chat_install_btn.hide()
             return ""
         issue = ""
+        resumable = False
         if self.provider.currentData() not in IMAGE_PROVIDERS:
             try:
-                from ..core.ai_installer import runtime_folder, runtime_complete
+                from ..core.ai_installer import runtime_folder, runtime_complete, runtime_setup_folder
                 managed = runtime_folder()
+                resumable = (runtime_setup_folder(managed) / 'checks').is_dir()
                 if managed.exists() and not runtime_complete(managed):
-                    raise ValueError("Установка компонентов ИИ не завершена. Установите их заново.")
+                    raise ValueError("Установка компонентов ИИ не завершена. Продолжите установку.")
                 runtime_command(self.runtime.text())
                 # Include the shell check without writing provider settings.
                 if os.name == 'nt':
@@ -1242,6 +1244,10 @@ class AITab(QWidget):
                 issue = str(exc)
         self.install_panel.setVisible(bool(issue) or self._installing)
         self.chat_install_btn.setVisible(bool(issue) and supported() and not self._installing)
+        if not self._installing:
+            label = 'Продолжить установку компонентов ИИ' if resumable else 'Установить компоненты ИИ'
+            self.chat_install_btn.setText(label)
+            self.install_btn.setText(label)
         return issue
 
     def _install_from_chat(self):
@@ -1304,7 +1310,6 @@ class AITab(QWidget):
         self._controls(False)
         self.install_cancel.hide()
         self.install_progress.hide()
-        self.install_btn.setText('Повторить установку компонентов ИИ')
         self.install_btn.setEnabled(supported())
         self._check_runtime()
 

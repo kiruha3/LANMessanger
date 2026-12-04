@@ -155,7 +155,8 @@ class InstallerTests(unittest.TestCase):
 
             def fixture_extract(archive, destination, _cancel):
                 if archive.name.endswith("win-x64.zip"):
-                    files = [f"node-v{installer.NODE_VERSION}-win-x64/node.exe"]
+                    node = f"node-v{installer.NODE_VERSION}-win-x64"
+                    files = [f"{node}/node.exe", f"{node}/node_modules/npm/bin/npm-cli.js"]
                 else:
                     files = ["package/rg.exe" if "ripgrep" in archive.name else "package/fd.exe"]
                 for name in files:
@@ -168,7 +169,7 @@ class InstallerTests(unittest.TestCase):
                 shell.parent.mkdir(parents=True)
                 shell.touch()
 
-            def fixture_run(_args, _cwd, env, _cancel, _timeout=600):
+            def fixture_run(_args, _cwd, env, _cancel, _timeout=600, **_kwargs):
                 stage = Path(env["npm_config_cache"]).parent / "runtime"
                 pi = stage / "node_modules/@mariozechner/pi-coding-agent/dist"
                 pi.mkdir(parents=True, exist_ok=True)
@@ -188,6 +189,65 @@ class InstallerTests(unittest.TestCase):
                 installer.install_runtime(lambda message, percent: events.append(percent), threading.Event(), target)
             self.assertTrue(installer.runtime_complete(target))
             self.assertEqual(events[-1], 100)
+
+    def test_retry_after_pi_failure_reuses_all_verified_components(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, "runtime")
+            events, npm_attempts = [], []
+
+            def put(destination, name):
+                path = destination / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"checked component")
+
+            def unzip(archive, destination, _cancel):
+                if archive.name.startswith("node-"):
+                    node = destination / f"node-v{installer.NODE_VERSION}-win-x64"
+                    put(node, "node.exe")
+                    put(node, "node_modules/npm/bin/npm-cli.js")
+                else:
+                    put(destination / "package", "rg.exe" if "ripgrep" in archive.name else "fd.exe")
+
+            def untar(_archive, destination, _cancel):
+                put(destination, "bin/bash.exe")
+
+            def run(args, cwd, env, _cancel, _timeout=600, **_kwargs):
+                if "install" not in args:
+                    return
+                npm_attempts.append(cwd)
+                stage = Path(args[args.index("--prefix") + 1])
+                cache = Path(env["npm_config_cache"])
+                if len(npm_attempts) == 1:
+                    put(cache, "keep-on-retry")
+                    raise ValueError("npm failed")
+                self.assertTrue((cache / "keep-on-retry").is_file())
+                put(stage, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js")
+                put(stage, "node_modules/@mariozechner/pi-coding-agent/dist/index.js")
+
+            report = lambda message, percent: events.append((message, percent))
+            with (patch.object(installer, "supported", return_value=True),
+                  patch.object(installer, "download") as download,
+                  patch.object(installer, "extract_zip", side_effect=unzip),
+                  patch.object(installer, "extract_tar", side_effect=untar),
+                  patch.object(installer, "run_hidden", side_effect=run)):
+                with self.assertRaisesRegex(ValueError, "npm failed"):
+                    installer.install_runtime(report, threading.Event(), target)
+                self.assertFalse(target.exists())
+                self.assertEqual(download.call_count, len(installer.ASSETS))
+                installer.install_runtime(report, threading.Event(), target)
+                self.assertEqual(download.call_count, len(installer.ASSETS))
+                self.assertEqual(npm_attempts[0], npm_attempts[1])
+            self.assertTrue(installer.runtime_complete(target))
+            self.assertTrue(any("Node.js" in message and "уже" in message for message, _ in events))
+            self.assertEqual(events[-1][1], 100)
+
+    def test_child_diagnostics_distinguish_success_and_npm_network_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ)
+            installer.run_hidden([sys.executable, "-c", "print('npm error code 0')"], Path(root), env, threading.Event())
+            with self.assertRaisesRegex(ValueError, r"Pi.*7.*ECONNRESET"):
+                installer.run_hidden([sys.executable, "-c", "print('npm error code ECONNRESET'); raise SystemExit(7)"],
+                                     Path(root), env, threading.Event(), label="Установка Pi")
 
 
 if __name__ == '__main__': unittest.main()
