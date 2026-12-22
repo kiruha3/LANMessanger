@@ -29,7 +29,8 @@ TOOL_NAMES = {"bash": "Команда", "read": "Чтение", "write": "Зап
               "generate_image": "Запрос на генерацию", "get_image_status": "Проверка очереди",
               "ask_agent": "Вопрос другому агенту", "read_chat": "Чтение ИИ-чата",
               "list_chats": "Поиск ИИ-чатов", "list_image_models": "Модели изображений",
-              "cancel_image_generation": "Запрос отмены генерации", "list_agent_models": "Модели агентов"}
+              "cancel_image_generation": "Запрос отмены генерации", "list_agent_models": "Модели агентов",
+              "validate_pptx": "Проверка презентации"}
 
 
 class MessageBody(QTextBrowser):

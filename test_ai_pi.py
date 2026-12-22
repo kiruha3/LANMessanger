@@ -108,6 +108,9 @@ console.log(getGlobalDispatcher().constructor.name);
             rpc.received.connect(events.append); rpc.error.connect(errors.append)
             config = {'provider':'lanmessenger-api', 'model':'test-model', 'endpoint':f'http://127.0.0.1:{server.server_port}/v1'}
             env = prepare_environment(Path(root), config, 'local-test-key')
+            git_bash_installed = sys.platform == "win32" and bool(env.pop("LANMESSENGER_SHELL", ""))
+            if git_bash_installed:
+                (Path(root) / "pi" / "settings.json").write_text("{}", encoding="utf-8")
             try:
                 rpc.start(program, ['--import', guard.as_uri()] + cli + ['--mode','rpc','--provider','lanmessenger-api','--model','test-model','--session',str(Path(root,'bash-session.jsonl')),'--no-extensions','--no-skills'], root, env)
                 wait_for(lambda: rpc.ready or errors)
@@ -118,6 +121,12 @@ console.log(getGlobalDispatcher().constructor.name);
                 tool = next(e for e in events if e.get('type') == 'tool_execution_end')
                 self.assertFalse(tool.get('isError'), str(tool))
                 self.assertEqual(Path(root,'bash-proof.txt').read_text(), 'bash-ok')
+                if git_bash_installed:
+                    instructions = "\n".join(str(message.get("content", "")) for message in server.requests[0]["messages"]
+                                             if message.get("role") in ("system", "developer"))
+                    self.assertIn("Git Bash", instructions)
+                    self.assertIn("%TEMP%", instructions)
+                    self.assertIn('"E:/project/check.mjs"', instructions)
             finally:
                 rpc.shutdown(); server.shutdown(); server.server_close(); thread.join(timeout=2)
 
@@ -137,6 +146,8 @@ console.log(getGlobalDispatcher().constructor.name);
             rpc.error.connect(errors.append)
             config = {"provider": "lanmessenger-api", "model": "test-model", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "thinking": "xhigh"}
             env = prepare_environment(Path(root), config, "local-test-key")
+            if sys.platform == "win32":
+                env["LANMESSENGER_SHELL"] = str(Path(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
             session = str(Path(root, "session.jsonl"))
             args = cli + ["--mode", "rpc", "--provider", "lanmessenger-api", "--model", "test-model", "--thinking", "xhigh", "--session", session, "--no-extensions", "--no-skills", "--append-system-prompt", "User instruction integration marker"]
             try:
@@ -150,6 +161,7 @@ console.log(getGlobalDispatcher().constructor.name);
                 self.assertTrue(any(e.get("type") == "tool_execution_end" for e in events))
                 self.assertEqual(len(server.requests), 2)
                 self.assertTrue(any(m.get('role') in ('system','developer') and 'User instruction integration marker' in str(m.get('content')) for m in server.requests[0]['messages']))
+                self.assertFalse(any(m.get('role') in ('system','developer') and 'The bash tool runs Git Bash on Windows' in str(m.get('content')) for m in server.requests[0]['messages']))
                 self.assertEqual([r.get("reasoning_effort") for r in server.requests], ["xhigh", "xhigh"])
                 for level, expected in (("high", "high"), ("off", "none")):
                     events.clear()

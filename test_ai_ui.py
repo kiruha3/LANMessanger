@@ -9,6 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
+from zipfile import ZipFile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton
@@ -1789,6 +1790,72 @@ class AITabTests(unittest.TestCase):
                             open_url.assert_called_once_with(QUrl.fromLocalFile(path))
                 finally:
                     row.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows UNC path handling")
+    def test_pptx_validation_rejects_an_outside_share_before_resolution(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                original_resolve = Path.resolve
+
+                def check_resolve(path, *args, **kwargs):
+                    self.assertFalse(str(path).startswith("\\\\"), "an unrelated share reached filesystem resolution")
+                    return original_resolve(path, *args, **kwargs)
+
+                event = {"type": "extension_ui_request", "method": "input", "title": "lanmessenger.validate_pptx",
+                         "id": "fixture", "placeholder": json.dumps({"path": "\\\\example.invalid\\outside\\deck.pptx"})}
+                with patch.object(Path, "resolve", check_resolve), patch.object(tab.rpc, "command") as reply:
+                    tab._event(event)
+                result = json.loads(reply.call_args.args[0]["value"])
+                self.assertIn("рабочей папки", result["error"])
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_pptx_validation_returns_manifest_error_to_pi_and_exposes_known_builder(self):
+        from app.core.ai import rpc_command
+        from test_ai_pi import LocalAPI
+
+        try:
+            rpc_command()
+        except ValueError as exc:
+            self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI) as server:
+            module = Path(root, "node_modules", "pptxgenjs")
+            module.mkdir(parents=True)
+            (module / "index.js").write_text("", encoding="utf-8")
+            with ZipFile(Path(root, "broken.pptx"), "w") as archive:
+                archive.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                                 '<Override PartName="/ppt/slideMasters/slideMaster2.xml" ContentType="application/xml"/></Types>')
+                archive.writestr("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>')
+                archive.writestr("ppt/presentation.xml", '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>')
+            server.requests = []
+            server.tool_name = "validate_pptx"
+            server.tool_arguments = {"path": "broken.pptx"}
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
+                tab.key.setText("fixture-key")
+                tab.model.setEditText("test-model")
+                tab.input.setPlainText("Проверь презентацию")
+                tab.send_btn.click()
+                wait_for(lambda: tab.current.get("outcome") in ("completed", "failed"), timeout=20)
+                self.assertEqual(tab.current.get("outcome"), "completed", tab.current.get("last_error"))
+                system = "\n".join(str(message.get("content", "")) for message in server.requests[0]["messages"]
+                                   if message.get("role") in ("system", "developer"))
+                self.assertIn((module / "index.js").as_posix(), system)
+                answer = next(message["content"] for message in server.requests[-1]["messages"] if message.get("role") == "tool")
+                self.assertIn("/ppt/slideMasters/slideMaster2.xml", str(answer))
+                tool = next(message for message in tab.current["messages"] if message.get("tool_name") == "validate_pptx")
+                self.assertEqual(tool["status"], "failed")
+            finally:
+                tab.shutdown()
+                tab.close()
+                server.shutdown()
+                worker.join(timeout=3)
 
     def test_expanded_tool_output_uses_only_transcript_scrollbar(self):
         with tempfile.TemporaryDirectory() as root:

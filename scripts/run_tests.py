@@ -31,6 +31,7 @@ TESTS = (
     "test_ai_timeline.py",
     "test_ai_ui.py",
     "test_ai_pi.py",
+    "test_pptx_integrity.py",
     "test_reconnect_stability.py",
 )
 

@@ -28,6 +28,7 @@ from ..core.ai_text import DEFAULT_CONTEXT_ANSWERS, TextCompletion, chat_endpoin
 from ..core.ai_images import (CLOUDFLARE_MODEL, HORDE_MODEL, HORDE_URL, IMAGE_PROVIDERS, ImageGenerator,
                               image_bytes, image_content, wait_for_image_cancellations)
 from ..core.ai_installer import RuntimeInstaller, runtime_environment, supported
+from ..core.pptx_integrity import validate_pptx
 from .ai_transcript import AITranscript
 from .ai_chat_tree import AIChatTree, AIChatTreeItem
 from .ai_instructions import InstructionsDialog
@@ -2319,6 +2320,7 @@ class AITab(QWidget):
         env["LANMESSENGER_AGENT_DEPTH"] = str(run.agent_depth)
         env["LANMESSENGER_DISABLED_TOOLS"] = json.dumps(excluded)
         env["LANMESSENGER_FILES_TOOL"] = "1" if files_grant else ""
+        env["LANMESSENGER_VALIDATE_PPTX"] = "1" if "read" in self.current.get("capabilities", []) else ""
         args += ["--mode", "rpc", "--provider", config["provider"], "--model", config["model"],
                  "--session", self.current["session"], "--no-extensions", "--no-prompt-templates"]
         if config["thinking"] != "auto":
@@ -3120,6 +3122,9 @@ class AITab(QWidget):
         if kind == "extension_ui_request" and event.get("method") == "input" and event.get("title") == "lanmessenger.mcp_call":
             self._files_request(run, event)
             return
+        if kind == "extension_ui_request" and event.get("method") == "input" and event.get("title") == "lanmessenger.validate_pptx":
+            self._validate_pptx_request(event)
+            return
         if kind in ("agent_start", "agent_end"):
             run.agent_active = kind == "agent_start"
             if run.agent_active:
@@ -3564,6 +3569,26 @@ class AITab(QWidget):
             result = {"id": chat["id"], "title": chat["title"]}
         run.rpc.command({"type": "extension_ui_response", "id": event["id"],
                          "value": json.dumps(result, ensure_ascii=False)})
+
+    def _validate_pptx_request(self, event):
+        try:
+            if self._stopped or "read" not in self.current.get("capabilities", []):
+                raise ValueError("У этого агента нет доступа к проверке PPTX.")
+            params = json.loads(event.get("placeholder", "{}"))
+            if not isinstance(params, dict) or not isinstance(params.get("path"), str) or not params["path"].strip():
+                raise ValueError("Укажите путь к готовому PPTX.")
+            folder = Path(os.path.abspath(self.current["folder"]))
+            path = Path(os.path.abspath(folder / params["path"]))
+            if not path.is_relative_to(folder) or path.suffix.lower() != ".pptx":
+                raise ValueError("Выберите файл .pptx внутри рабочей папки чата.")
+            path = path.resolve()
+            if not path.is_relative_to(folder.resolve()):
+                raise ValueError("Выберите файл .pptx внутри рабочей папки чата.")
+            result = validate_pptx(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            result = {"error": self.rpc.redact(str(exc))}
+        self.rpc.command({"type": "extension_ui_response", "id": event["id"],
+                          "value": json.dumps(result, ensure_ascii=False)})
 
     def _read_chat_request(self, event):
         try:
