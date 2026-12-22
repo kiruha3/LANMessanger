@@ -1,15 +1,17 @@
 import os
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtGui import QImage
+from PyQt6.QtCore import QPoint, Qt, QUrl
+from PyQt6.QtGui import QDesktopServices, QImage
 from PyQt6.QtTest import QSignalSpy, QTest
-from PyQt6.QtWidgets import QApplication, QListWidgetItem, QMenu
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QListWidgetItem, QMenu
 
 from app.core.engine import ChatMessage
 from app.ui.chat_window import BubbleDelegate, ChatHistory, ChatPanel, PAD_X, PAD_Y, _layout
@@ -70,6 +72,72 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.history.selected_text(), "фрагмент")
         QTest.keyClick(self.history, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
         self.assertEqual(APP.clipboard().text(), "фрагмент")
+
+    def test_web_links_open_on_click_and_can_still_be_selected(self):
+        address = "https://example.org/a_(b)?q=1&x=2#top"
+        for direction in ("in", "out"):
+            with self.subTest(direction=direction):
+                text = f"Смотри ({address})."
+                message = (direction, "Друг", text, time.time(), "read", None, None, direction)
+                item = self.add_message(self.history, message)
+                _, document, *_ = _layout(message, self.history.visualItemRect(item).width())
+                location = document.find(address).selectionStart() + 5
+                point = self.text_point(self.history, item, location)
+                with patch.object(QDesktopServices, "openUrl") as open_url:
+                    QTest.mouseClick(self.history.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                    open_url.assert_called_once_with(QUrl(address))
+                    self.select_fragment(self.history, item, address)
+                    self.assertEqual(self.history.selected_text(), address)
+                    self.assertEqual(open_url.call_count, 1)
+
+    def test_preview_loads_page_title_only_when_requested(self):
+        requests = []
+
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b'<title>Page title</title><meta name="description" content="A local preview">')
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            address = f"http://127.0.0.1:{server.server_port}/guide"
+            engine = MagicMock()
+            engine.node_by_key.return_value = None
+            engine.tunnel.rdp_port.return_value = None
+            engine.chat.return_value = [ChatMessage("id", "in", "Друг", address, int(time.time()))]
+            panel = ChatPanel(engine)
+            try:
+                panel.resize(800, 450)
+                panel.show()
+                panel.set_key("peer")
+                APP.processEvents()
+                self.assertEqual(requests, [])
+                item = panel.history.item(panel.history.count() - 1)
+                _, document, *_ = _layout(item.data(Qt.ItemDataRole.UserRole), panel.history.visualItemRect(item).width())
+                point = self.text_point(panel.history, item, document.find(address).selectionStart() + 5)
+                with patch.object(QMenu, "exec", lambda menu, _pos: next(a for a in menu.actions() if a.text() == "Показать превью")):
+                    panel._history_menu(point)
+                dialog = panel.findChild(QDialog)
+                self.assertIsNotNone(dialog)
+                for _ in range(100):
+                    labels = [label.text() for label in dialog.findChildren(QLabel)]
+                    if "Page title" in labels:
+                        break
+                    QTest.qWait(20)
+                self.assertIn("Page title", labels)
+                self.assertIn("A local preview", labels)
+                self.assertEqual(requests, ["/guide"])
+            finally:
+                panel.close()
+                server.shutdown()
+                thread.join(timeout=3)
 
     def test_reverse_selection_handles_outgoing_unicode_and_quotes(self):
         message = ("out", "Я", "Привет 👋 нужный фрагмент", time.time(), "read", None, ("Друг", "Цитата"), "unicode-id")

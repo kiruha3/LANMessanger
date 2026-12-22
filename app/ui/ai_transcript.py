@@ -5,6 +5,7 @@ Adapted presentation: Copyright (c) 2026 Michael Yong, MIT (licenses/bb-MIT.txt)
 import json
 import math
 import shutil
+import sys
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
@@ -15,6 +16,7 @@ from ..core.ai_images import image_bytes
 
 from . import theme
 from .ai_welcome import AIWelcome
+from .chat_links import PREVIEW_LABEL, link_markup, show_link_preview, web_url
 
 
 STATUS = {"queued": "Ожидает", "running": "Выполняется…", "completed": "Завершено",
@@ -56,10 +58,17 @@ class MessageBody(QTextBrowser):
     def _open_link(self, url):
         resolved = self.document().baseUrl().resolved(url)
         scheme = resolved.scheme().lower()
+        if self.allow_local_links and sys.platform == "win32" and len(scheme) == 1 and scheme.isalpha() and not resolved.authority():
+            path = resolved.path().replace("\\", "/")
+            if path.startswith("/"):
+                if resolved.hasFragment():
+                    path += "#" + resolved.fragment(QUrl.ComponentFormattingOption.FullyDecoded)
+                resolved = QUrl.fromLocalFile(f"{scheme.upper()}:{path}")
+                scheme = "file"
         if scheme in ("http", "https") or (scheme == "file" and self.allow_local_links):
             QDesktopServices.openUrl(resolved)
 
-    def set_content(self, text, markdown=False):
+    def set_content(self, text, markdown=False, web_links=False):
         # Streaming providers can emit long whitespace tails; keep the raw transcript intact.
         text = text.rstrip()
         if markdown:
@@ -80,6 +89,9 @@ class MessageBody(QTextBrowser):
                         cursor.mergeCharFormat(format_)
                     iterator += 1
                 block = block.next()
+        elif web_links:
+            content = link_markup(text, theme.bubbles()["accent"])
+            self.setHtml(f'<span style="white-space: pre-wrap">{content}</span>')
         else:
             self.setPlainText(text)
         self._fit_height()
@@ -88,6 +100,17 @@ class MessageBody(QTextBrowser):
         self.document().setTextWidth(max(40, self.viewport().width()))
         height = math.ceil(self.document().size().height()) + 8
         self.setFixedHeight(max(32, height))
+
+    def contextMenuEvent(self, event):
+        url = web_url(self.anchorAt(event.pos()))
+        if url is None:
+            super().contextMenuEvent(event)
+            return
+        menu = self.createStandardContextMenu(event.pos())
+        action = menu.addAction(PREVIEW_LABEL)
+        if menu.exec(event.globalPos()) is action:
+            show_link_preview(url, self)
+        menu.deleteLater()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -356,7 +379,7 @@ class TranscriptRow(QFrame):
             self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
             self.header.blockSignals(False)
             self.body.setVisible(expanded)
-        self.body.set_content(text, markdown=self.role == "assistant")
+        self.body.set_content(text, markdown=self.role == "assistant", web_links=self.role == "user")
         paths = message.get("images", []) if self.role in ("assistant", "user") else []
         if not isinstance(paths, list):
             paths = []

@@ -11,10 +11,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
-from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QPushButton
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QContextMenuEvent, QDesktopServices
 from PyQt6.QtTest import QTest
 from app.ui.ai_tab import AITab
+from app.ui.ai_transcript import TranscriptRow
 
 APP = QApplication.instance() or QApplication([])
 
@@ -1739,6 +1741,54 @@ class AITabTests(unittest.TestCase):
             finally:
                 tab.shutdown()
                 tab.close()
+
+    def test_user_links_open_in_both_ai_chat_modes(self):
+        address = "https://example.org/a?q=1&x=2#top"
+        text = f"👋  Смотри ({address}).\nВторая строка  <текст>"
+        for text_chat in (True, False):
+            with self.subTest(text_chat=text_chat):
+                row = TranscriptRow({"role": "user", "text": text, "text_chat": text_chat}, ".")
+                row.resize(650, 200)
+                row.show()
+                try:
+                    APP.processEvents()
+                    self.assertEqual(row.body.toPlainText(), text)
+                    cursor = row.body.document().find(address)
+                    cursor.setPosition(cursor.selectionStart() + 5)
+                    point = row.body.cursorRect(cursor).center()
+                    with patch.object(QDesktopServices, "openUrl") as open_url:
+                        QTest.mouseClick(row.body.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                        open_url.assert_called_once_with(QUrl(address))
+                    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, row.body.viewport().mapToGlobal(point))
+                    with (patch.object(QMenu, "exec", lambda menu, _pos: menu.actions()[-1]),
+                          patch("app.ui.ai_transcript.show_link_preview") as preview):
+                        QApplication.sendEvent(row.body.viewport(), event)
+                        preview.assert_called_once_with(QUrl(address), row.body)
+                finally:
+                    row.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows drive path handling")
+    def test_agent_markdown_opens_absolute_windows_file_only_in_agent_chat(self):
+        path = "E:/demo/pilot #draft.pptx"
+        for text_chat, destination in ((True, "<E:/demo/pilot #draft.pptx>"), (False, "<E:/demo/pilot #draft.pptx>"),
+                                       (False, "E:/demo/pilot%20%23draft.pptx")):
+            with self.subTest(text_chat=text_chat, destination=destination):
+                text = f"[Презентация]({destination})"
+                row = TranscriptRow({"role": "assistant", "text": text, "text_chat": text_chat}, ".")
+                row.resize(500, 140)
+                row.show()
+                try:
+                    APP.processEvents()
+                    cursor = row.body.document().find("Презентация")
+                    cursor.setPosition(cursor.selectionStart() + 3)
+                    with patch.object(QDesktopServices, "openUrl") as open_url:
+                        QTest.mouseClick(row.body.viewport(), Qt.MouseButton.LeftButton, pos=row.body.cursorRect(cursor).center())
+                        if text_chat:
+                            open_url.assert_not_called()
+                        else:
+                            open_url.assert_called_once_with(QUrl.fromLocalFile(path))
+                finally:
+                    row.close()
 
     def test_expanded_tool_output_uses_only_transcript_scrollbar(self):
         with tempfile.TemporaryDirectory() as root:

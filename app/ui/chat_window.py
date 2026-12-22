@@ -4,7 +4,7 @@ import threading
 import time
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAbstractTextDocumentLayout, QColor, QImage, QKeySequence, QPainter, QTextCursor, QTextDocument
+from PyQt6.QtGui import QAbstractTextDocumentLayout, QColor, QDesktopServices, QImage, QKeySequence, QPainter, QTextCursor, QTextDocument
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 
 from ..core.engine import Engine
 from . import theme
+from .chat_links import PREVIEW_LABEL, link_markup, show_link_preview, web_url
 
 STATUS_WORDS = {"sending": "Отправляется", "sent": "Отправлено",
                 "delivered": "Доставлено", "read": "Прочитано",
@@ -55,7 +56,7 @@ def _layout(msg, avail_w: int):
     colors = theme.bubbles()
     ts_col = colors["ts"]
     time_str = time.strftime("%H:%M", time.localtime(ts))
-    body = html.escape(text).replace("\n", "<br>")
+    body = link_markup(text, colors["accent"])
     if img:
         path = Engine.img_path(img).replace("\\", "/")
         body += f'<br><img src="file:///{path}" width="280">'
@@ -103,6 +104,7 @@ class ChatHistory(QListWidget):
         self._selection_message = None
         self._anchor = self._position = 0
         self._dragging = False
+        self._pressed_link = None
 
     def selection_for(self, msg):
         if self._selection_message and self._selection_message[7] == msg[7]:
@@ -124,6 +126,7 @@ class ChatHistory(QListWidget):
         self._selection_message = None
         self._anchor = self._position = 0
         self._dragging = False
+        self._pressed_link = None
         self.viewport().update()
 
     def _text_position(self, item, pos, clamp=False):
@@ -140,7 +143,15 @@ class ChatHistory(QListWidget):
         position = max(0, min(position, doc.characterCount() - 1))
         if not clamp and doc.characterAt(position) == "\ufffc":
             return None
-        return doc, position
+        return doc, position, doc.documentLayout().anchorAt(point)
+
+    def link_at(self, item, pos):
+        msg = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if msg and msg[0] != "sep" and msg[2]:
+            hit = self._text_position(item, pos)
+            if hit is not None:
+                return web_url(hit[2])
+        return None
 
     def _selection_item(self):
         if self._selection_message:
@@ -157,12 +168,14 @@ class ChatHistory(QListWidget):
             msg = item.data(Qt.ItemDataRole.UserRole) if item else None
             self._selection_message = None
             self._anchor = self._position = 0
+            self._pressed_link = None
             self.viewport().update()
             if msg and msg[0] != "sep" and msg[2]:
                 hit = self._text_position(item, event.position())
                 if hit is not None:
                     self._selection_message = msg
                     self._anchor = self._position = hit[1]
+                    self._pressed_link = web_url(hit[2])
                     self._dragging = True
                     self.setFocus(Qt.FocusReason.MouseFocusReason)
                     event.accept()
@@ -174,6 +187,8 @@ class ChatHistory(QListWidget):
             item = self._selection_item()
             if item:
                 self._position = self._text_position(item, event.position(), clamp=True)[1]
+                if self._position != self._anchor:
+                    self._pressed_link = None
                 self.viewport().update()
             event.accept()
             return
@@ -182,6 +197,12 @@ class ChatHistory(QListWidget):
     def mouseReleaseEvent(self, event):
         if self._dragging and event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
+            url, self._pressed_link = self._pressed_link, None
+            if url is not None:
+                item = self.itemAt(event.position().toPoint())
+                msg = item.data(Qt.ItemDataRole.UserRole) if item else None
+                if msg and msg[0] != "sep" and msg[7] == self._selection_message[7] and self.link_at(item, event.position()) == url:
+                    QDesktopServices.openUrl(url)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -192,13 +213,14 @@ class ChatHistory(QListWidget):
         if event.button() == Qt.MouseButton.LeftButton and msg and msg[0] != "sep" and msg[2]:
             hit = self._text_position(item, event.position())
             if hit is not None:
-                doc, position = hit
+                doc, position, _ = hit
                 cursor = QTextCursor(doc)
                 cursor.setPosition(position)
                 cursor.select(QTextCursor.SelectionType.WordUnderCursor)
                 self._selection_message = msg
                 self._anchor, self._position = cursor.selectionStart(), cursor.selectionEnd()
                 self._dragging = False
+                self._pressed_link = None
                 self.setFocus(Qt.FocusReason.MouseFocusReason)
                 self.viewport().update()
                 event.accept()
@@ -391,6 +413,8 @@ class ChatPanel(QWidget):
         selected = self.history.selected_text() if selection else ""
         copy_act = menu.addAction("Копировать выделенное" if selected else "Копировать")
         reply_act = menu.addAction("Ответить")
+        url = self.history.link_at(item, pos)
+        preview_act = menu.addAction(PREVIEW_LABEL) if url is not None else None
         act = menu.exec(self.history.viewport().mapToGlobal(pos))
         if act is copy_act:
             if selected:
@@ -399,6 +423,8 @@ class ChatPanel(QWidget):
                 self._copy_message(msg)
         elif act is reply_act:
             self._set_reply(msg)
+        elif preview_act is not None and act is preview_act:
+            show_link_preview(url, self)
 
     def _copy_message(self, msg):
         cb = QApplication.clipboard()
