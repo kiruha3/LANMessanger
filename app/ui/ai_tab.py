@@ -3088,6 +3088,8 @@ class AITab(QWidget):
             if any(token in lower for token in ("context_length", "context window", "too many tokens", "maximum context", "context overflow")):
                 return "История превышает лимит модели. Уменьшите число ответов в поле «Контекст» и повторите запрос."
             return text
+        if lower == "503" or lower.startswith("503 "):
+            return f"API временно недоступен. Повторите запрос позже в этом чате.\n{text}"
         if "шестерёнку" in lower or "рабочая папка" in lower or lower.startswith("внутренняя ошибка обработки задачи"):
             return text
         prefix = "Нажмите шестерёнку рядом с моделью → выберите нужный аккаунт. "
@@ -3295,6 +3297,8 @@ class AITab(QWidget):
     def _finish_text_run(self, outcome):
         self._run().files_calls.clear()
         self.files_mcp.cancel_owner(self.current["id"])
+        messages = self.current["messages"]
+        last_message = messages[-1] if messages else {}
         if outcome == "completed":
             pending = list(self._run().steering.items())
             for request_id in self._run().steering:
@@ -3309,7 +3313,10 @@ class AITab(QWidget):
         if outcome == "failed":
             guidance = self._error_guidance(self._task_error)
             self.current["last_error"] = guidance
-            self.current["messages"].append({"role": "system", "text": guidance})
+            if last_message.get("role") == "system" and last_message.get("text") == self._task_error:
+                last_message["text"] = guidance
+            else:
+                messages.append({"role": "system", "text": guidance})
             if self._visible_run():
                 self.status.setText(guidance)
         elif self._visible_run():
@@ -3389,7 +3396,7 @@ class AITab(QWidget):
                     # newly created targets are always owned as direct children below.
                     existing = self._runs.get(chat["id"])
                     if chat is self.current or chat.get("running") or (existing and (existing.pending or existing.rpc.busy or existing.images.busy or existing.agent_parent_request)):
-                        raise ValueError("Чат занят или ожидает этот запрос. Дождитесь завершения либо выберите новый чат.")
+                        raise ValueError(f"Чат «{chat['title']}» занят или ожидает этот запрос. Повторите после завершения его задачи.")
                     if existing and (existing.draft.strip() or existing.attachments or
                                      (existing is self._selected_run and self.input.toPlainText().strip())):
                         raise ValueError("В чате есть неотправленный черновик. Выберите новый чат, чтобы его сохранить.")
@@ -3564,8 +3571,11 @@ class AITab(QWidget):
             if not isinstance(params, dict):
                 raise ValueError("Некорректный запрос чата.")
             if event["title"] == "lanmessenger.list_chats":
-                query = str(params.get("query", "")).casefold()
-                chats = [c for c in self.store.chats if query in c["title"].casefold()]
+                query = str(params.get("query", "")).strip().casefold()
+                chats = self.store.chats
+                if query:
+                    caller_id = self.current["id"]
+                    chats = [chat for chat in chats if chat["id"] != caller_id and query in chat["title"].casefold()]
                 result = {"total": len(chats), "chats": [
                     {k: c.get(k) for k in ("id", "title", "folder", "model", "running", "parent_chat_id", "profile_id", "image_queue")}
                     for c in chats[:50]]}

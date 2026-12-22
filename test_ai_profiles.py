@@ -400,6 +400,67 @@ class ProfileTests(unittest.TestCase):
                 tab.shutdown(); tab.close()
             self.assertEqual(AIStore(root).chats[0]["outcome"], "failed")
 
+    def test_title_search_skips_requesting_chat_and_reads_exact_busy_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                caller = tab._run()
+                caller.chat.update(title="Найди чат про Ideco", running=True)
+                neighbor = tab.store.new_chat(root)
+                neighbor["title"] = "Маршрутизатор и PPPoE"
+                tab._fill_chats()
+                tab._select_chat(tab.store.chats.index(neighbor))
+
+                def call_tool(name, params):
+                    with patch.object(caller.rpc, "command") as reply:
+                        tab._dispatch_run(caller, tab._event, {"type": "extension_ui_request", "method": "input",
+                                          "title": "lanmessenger." + name, "id": name,
+                                          "placeholder": json.dumps(params)})
+                        return json.loads(reply.call_args.args[0]["value"])
+
+                self.assertEqual(call_tool("list_chats", {"query": "Ideco"}), {"total": 0, "chats": []})
+                target = tab.store.new_chat(root)
+                target.update(title="Ideco-офис", running=True,
+                              messages=[{"role": "assistant", "text": "Сохранённый ответ Ideco"}])
+                matches = call_tool("list_chats", {"query": "Ideco"})["chats"]
+                self.assertEqual([chat["id"] for chat in matches], [target["id"]])
+                result = call_tool("read_chat", {"chat_id": target["id"]})
+                self.assertEqual(result["id"], target["id"])
+                self.assertTrue(result["running"])
+                self.assertEqual(result["messages"][0]["text"], "Сохранённый ответ Ideco")
+                self.assertIn("Ideco-офис", call_tool("ask_agent", {"chat_id": target["id"], "question": "Проверь"})["error"])
+                self.assertIs(tab.current, neighbor)
+                self.assertEqual(tab.store.agent_links, {})
+            finally:
+                tab.shutdown(); tab.close()
+
+    def test_503_after_chat_read_keeps_tool_result_and_one_error_after_reopen(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab._begin_task("Прочитай Ideco")
+                tool_result = '{"title":"Ideco-офис","running":true}'
+                tab._event({"type": "tool_execution_end", "toolName": "read_chat", "toolCallId": "ideco-read",
+                            "result": {"content": [{"type": "text", "text": tool_result}]}})
+                tab._event({"type": "message_end", "message": {"role": "assistant", "stopReason": "error",
+                            "errorMessage": "503 Our servers are currently overloaded.", "content": []}})
+                tab._event({"type": "agent_end"})
+            finally:
+                tab.shutdown(); tab.close()
+
+            reopened = AITab(data_dir=root, work_dir=root)
+            try:
+                chat = reopened.current
+                self.assertEqual(chat["outcome"], "failed")
+                self.assertFalse(chat["running"])
+                self.assertIn("API временно недоступен", reopened.status.text())
+                self.assertEqual([row["text"] for row in chat["messages"] if row["role"] == "user"], ["Прочитай Ideco"])
+                tools = [row for row in chat["messages"] if row["role"] == "tool"]
+                self.assertEqual([(row["status"], row["result"]) for row in tools], [("completed", tool_result)])
+                self.assertEqual(sum("503" in row.get("text", "") for row in chat["messages"]), 1)
+            finally:
+                reopened.shutdown(); reopened.close()
+
     def test_incomplete_chat_schema_is_reported_without_overwriting(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root, "state.json")
