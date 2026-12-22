@@ -195,6 +195,7 @@ class TranscriptRow(QFrame):
         self._image_paths = []
         self._image_widgets = []
         self._followup_actions = None
+        self._followup_status = None
         self.expandable = self.role in ("tool", "thinking")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -255,37 +256,41 @@ class TranscriptRow(QFrame):
         self.agent_result_toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
 
     def _show_followup_actions(self, message):
-        status = message.get("status")
+        status = None if message.get("archived") else message.get("status")
         plain = message.get("text_chat")
-        editable_queue = plain and status == "queued"
-        if status not in ("restored", "unknown", "rejected") and not editable_queue:
-            if self._followup_actions:
-                self._followup_actions.hide()
+        if self._followup_actions and self._followup_status != status:
+            self.layout().removeWidget(self._followup_actions)
+            self._followup_actions.hide()
+            self._followup_actions.deleteLater()
+            self._followup_actions = None
+        if status not in ("restored", "unknown", "rejected", "queued"):
             return
         if self._followup_actions is None:
+            self._followup_status = status
             self._followup_actions = QWidget(self)
             self._followup_actions.setObjectName("aiFollowupRecoveryActions")
             self._followup_actions.setStyleSheet("QWidget#aiFollowupRecoveryActions { background: transparent; }")
             layout = QHBoxLayout(self._followup_actions)
             layout.setContentsMargins(0, 0, 0, 0)
             request_id = message["id"]
-            actions = [("send", "Отправить"), ("edit", "Изменить"), ("remove", "Убрать")]
-            if plain:
+            actions = [("edit", "Изменить"), ("remove", "Убрать")]
+            if status != "queued":
+                actions.insert(0, ("send", "Повторить" if status == "unknown" else "Отправить"))
+            elif not plain:
+                actions.insert(0, ("clarify", "Уточнить сейчас"))
+            if plain and status != "queued":
                 actions.append(("rebind", "С текущим аккаунтом"))
             for action, title in actions:
                 button = QPushButton(title)
                 button.clicked.connect(lambda _checked=False, action=action: self.followup_action.emit(request_id, action))
                 layout.addWidget(button)
-                if action == "send":
-                    self._retry_followup = button
-                elif action == "rebind":
-                    self._rebind_followup = button
+                if action == "clarify":
+                    self._clarify_followup = button
+                    button.setToolTip("Снять с очереди и уточнить текущую задачу. Если работает инструмент, он сначала завершится.")
             layout.addStretch(1)
             self.layout().addWidget(self._followup_actions)
-        self._retry_followup.setText("Повторить" if status == "unknown" else "Отправить")
-        self._retry_followup.setVisible(not editable_queue)
-        if plain:
-            self._rebind_followup.setVisible(not editable_queue)
+        if status == "queued" and not plain:
+            self._clarify_followup.setEnabled(message.get("can_clarify", False))
         self._followup_actions.show()
 
     def update_message(self, message):

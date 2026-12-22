@@ -37,6 +37,9 @@ from .switch import Switch
 from . import theme
 
 
+ARCHIVE_GROUP = "archive"
+
+
 class AIChatInput(QPlainTextEdit):
     submitted = pyqtSignal()
     image_received = pyqtSignal(object)
@@ -214,7 +217,7 @@ class AITab(QWidget):
                               config={}, key="", profile_id="", image_tool_requests={}, image_catalog_requests={},
                               image_status_requests={}, agent_requests={}, agent_parent_request=None, agent_depth=0,
                                draft=chat.get("draft", "") if chat else "", disabled_tools=(), steering={},
-                               followups={}, redirect=None, pending_followup=None,
+                               followups={}, redirect=None, pending_followup=None, editing_followup=None,
                               using_tools=False, agent_active=False, context_usage=None, text_api=None, text_reply=None,
                               text_request=None, text_next=None, text_selection=None, text_can_continue=True,
                               files_grant=None, files_calls={})
@@ -721,6 +724,10 @@ class AITab(QWidget):
         right_layout.addWidget(self.chat_install_btn, 0, Qt.AlignmentFlag.AlignLeft)
         right_layout.addWidget(self.followup_actions, 0, Qt.AlignmentFlag.AlignRight)
         right_layout.addWidget(self.composer)
+        self.restore_chat_btn = QPushButton("Вернуть чат из архива")
+        self.restore_chat_btn.clicked.connect(lambda: self._set_chat_archived(self.current["id"], False))
+        self.restore_chat_btn.hide()
+        right_layout.addWidget(self.restore_chat_btn, 0, Qt.AlignmentFlag.AlignCenter)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(left)
         splitter.addWidget(right)
@@ -1335,12 +1342,14 @@ class AITab(QWidget):
         selected_id = self._current["id"] if self._current else self.store.active_chat
         resolved = {folder: str(Path(folder).resolve()) for folder in {chat["folder"] for chat in self.store.chats}}
         folder_paths = {chat["id"]: resolved[chat["folder"]] for chat in self.store.chats}
-        folder_keys = {chat_id: os.path.normcase(path) for chat_id, path in folder_paths.items()}
+        folder_keys = {chat["id"]: ARCHIVE_GROUP if chat.get("archived") else os.path.normcase(folder_paths[chat["id"]])
+                       for chat in self.store.chats}
         ordered = sorted(self.store.chats, key=lambda chat: chat.get("last_activity", 0), reverse=True)
         projects_in_order = {key: rank for rank, key in enumerate(dict.fromkeys(
-            folder_keys[chat["id"]] for chat in ordered))}
+            folder_keys[chat["id"]] for chat in ordered if not chat.get("archived")))}
+        projects_in_order[ARCHIVE_GROUP] = len(projects_in_order)
         parents = {chat["id"]: chat["parent_chat_id"] for chat in ordered
-                   if chat.get("delegated") and chat.get("parent_chat_id") in folder_keys
+                   if not chat.get("archived") and chat.get("delegated") and chat.get("parent_chat_id") in folder_keys
                    and folder_keys[chat["parent_chat_id"]] == folder_keys[chat["id"]]}
         for chat_id in tuple(parents):
             ancestor, seen = chat_id, set()
@@ -1379,7 +1388,7 @@ class AITab(QWidget):
                 if key not in projects:
                     project = AIChatTreeItem(self.chat_list)
                     project.setData(0, Qt.ItemDataRole.UserRole, key)
-                    project.setToolTip(0, folder_paths[chat_id])
+                    project.setToolTip(0, "Чаты из всех папок" if key == ARCHIVE_GROUP else folder_paths[chat_id])
                     project.setIcon(0, self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
                     projects[key] = project
                 projects[key].order = projects_in_order[key]
@@ -1396,6 +1405,10 @@ class AITab(QWidget):
                     parent = self.chat_list.items.get(parents.get(chat_id), projects[folder_keys[chat_id]])
                     parent.addChild(self.chat_list.items[chat_id])
                 for key, project in projects.items():
+                    if key == ARCHIVE_GROUP:
+                        project.setText(0, f"Архив ({counts[key]})")
+                        project.setExpanded(expanded.get(key, False))
+                        continue
                     folder = Path(project.toolTip(0))
                     project.setText(0, f"{folder.name or str(folder)} ({counts[key]})")
                     project.setExpanded(expanded.get(key, True))
@@ -1507,8 +1520,42 @@ class AITab(QWidget):
         action.triggered.connect(lambda: self._toggle_chat_pin(chat_id))
         rename = menu.addAction("Переименовать чат…")
         rename.triggered.connect(lambda: self._prompt_rename_chat(chat_id), Qt.ConnectionType.QueuedConnection)
+        menu.addSeparator()
+        archive = not chat.get("archived")
+        move = menu.addAction("В архив" if archive else "Вернуть из архива")
+        if archive and self._chat_in_use(chat):
+            move.setText("В архив после завершения задачи")
+            move.setEnabled(False)
+        move.triggered.connect(lambda: self._set_chat_archived(chat_id, archive), Qt.ConnectionType.QueuedConnection)
         menu.popup(self.chat_list.viewport().mapToGlobal(point))
         menu.aboutToHide.connect(menu.deleteLater)
+
+    def _chat_in_use(self, chat):
+        run = self._runs.get(chat["id"])
+        return bool(chat.get("running") or (run and (
+            run.pending or run.rpc.busy or run.images.busy or run.text_api or run.text_next is not None
+            or run.agent_parent_request or run.agent_requests or run.redirect or run.followups or run.steering)))
+
+    def _set_chat_archived(self, chat_id, archived):
+        if self._closed or not self.store or self._installing or self._logging_in:
+            return
+        chat = next((entry for entry in self.store.chats if entry["id"] == chat_id), None)
+        if not chat or bool(chat.get("archived")) == archived or (archived and self._chat_in_use(chat)):
+            return
+        chat["archived"] = archived
+        if not self._save():
+            chat["archived"] = not archived
+            return
+        if archived and self.current is chat:
+            replacement = max((entry for entry in self.store.chats if not entry.get("archived")),
+                              key=lambda entry: (entry["folder"] == chat["folder"], entry.get("last_activity", 0)),
+                              default=None)
+            if replacement:
+                self._open_ai_chat(replacement["id"])
+        self._fill_chats()
+        if self.current is chat:
+            self._select_chat(self.store.chats.index(chat))
+        self.chat_list.scrollToItem(self.chat_list.items[self.current["id"]])
 
     def _prompt_rename_chat(self, chat_id):
         if self._closed or not self.store:
@@ -1601,7 +1648,8 @@ class AITab(QWidget):
             return
         key = os.path.normcase(str(path))
         index = next((i for i, chat in enumerate(self.store.chats)
-                      if chat.get("mode") != "text" and os.path.normcase(str(Path(chat["folder"]).resolve())) == key), -1)
+                      if not chat.get("archived") and chat.get("mode") != "text"
+                      and os.path.normcase(str(Path(chat["folder"]).resolve())) == key), -1)
         if index < 0:
             self._persist_connection()
             self.store.new_chat(str(path))
@@ -1696,7 +1744,7 @@ class AITab(QWidget):
         self._controls(self._task_busy() or bool(self._pending))
         self.output.set_activity(*self._run().activity)
         self.error_settings_btn.hide()
-        self.image_resume_btn.setVisible(bool(self.current.get("image_job")))
+        self.image_resume_btn.setVisible(bool(self.current.get("image_job")) and not self.current.get("archived"))
         if not available:
             self.status.setText("Рабочая папка этого чата недоступна. История сохранена. Нажмите «Добавить папку…» и выберите существующий проект.")
         elif self.current.get("last_error"):
@@ -1994,11 +2042,20 @@ class AITab(QWidget):
     def _recover_followup(self, request_id, action):
         chat = self.current
         entry = chat["outbox"].get(request_id) if chat else None
+        if not entry or chat.get("archived") or entry["status"] not in ("restored", "unknown", "rejected", "queued"):
+            return
         plain = self._is_plain_chat()
-        if not entry or (entry["status"] not in ("restored", "unknown", "rejected")
-                         and not (plain and entry["status"] == "queued")):
+        run = self._run()
+        queued_agent = not plain and entry["status"] == "queued"
+        if queued_agent and request_id not in run.followups:
+            return
+        if action == "clarify":
+            if queued_agent and self._can_followup() and self.clarify_btn.isEnabled():
+                self._send_clarification(entry["text"], request_id)
             return
         if action in ("send", "rebind"):
+            if entry["status"] == "queued":
+                return
             if self._task_busy() or self._pending or not self.send_btn.isEnabled():
                 self.status.setText("Дождитесь завершения текущей задачи, чтобы отправить сохранённое сообщение.")
                 self.status.show()
@@ -2009,9 +2066,19 @@ class AITab(QWidget):
                 self._send_task(entry["text"], request_id)
             return
         if action == "edit":
-            text, accepted = QInputDialog.getMultiLineText(
-                self, "Изменить сообщение", "Сообщение", entry["text"])
-            if not accepted or not text.strip() or self.current is not chat or chat["outbox"].get(request_id) != entry:
+            if queued_agent:
+                run.editing_followup = request_id
+            try:
+                text, accepted = QInputDialog.getMultiLineText(
+                    self, "Изменить сообщение", "Сообщение", entry["text"])
+            finally:
+                if queued_agent:
+                    run.editing_followup = None
+            if self._closed or self.current is not chat or chat["outbox"].get(request_id) is not entry:
+                return
+            if not accepted or not text.strip():
+                if queued_agent:
+                    self._send_next_followup()
                 return
             entry = {**entry, "text": text.strip()}
         elif action == "remove":
@@ -2021,7 +2088,14 @@ class AITab(QWidget):
         if self._write_outbox(request_id, entry):
             if plain:
                 self._controls(self._task_busy())
+            elif queued_agent:
+                if entry is None:
+                    run.followups.pop(request_id, None)
+                else:
+                    run.followups[request_id] = entry["text"]
             self._render()
+            if queued_agent:
+                self._send_next_followup()
 
     def _save_connection(self):
         self._connection_save_timer.stop()
@@ -2046,6 +2120,8 @@ class AITab(QWidget):
         return config
 
     def _send(self):
+        if self.current and self.current.get("archived"):
+            return
         text = self.input.toPlainText().strip()
         if self._is_plain_chat():
             if text and self.send_btn.isEnabled():
@@ -2791,7 +2867,7 @@ class AITab(QWidget):
             self._dispatch_run(self._selected_run, self._render)
 
     def _resume_image(self):
-        if not self.current or not self.current.get("image_job") or self._task_busy():
+        if not self.current or self.current.get("archived") or not self.current.get("image_job") or self._task_busy():
             return
         try:
             self.current.update(running=True, interrupted=False)
@@ -2810,6 +2886,9 @@ class AITab(QWidget):
             return
         active = active or self.images.busy or bool(self._run().redirect)
         plain = self._is_plain_chat()
+        archived = bool(self.current and self.current.get("archived"))
+        self.composer.setVisible(not archived)
+        self.restore_chat_btn.setVisible(archived)
         for widget in (self.account, self.account_add, self.account_rename, self.model, self.settings_model,
                        self.catalog_btn, self.folder_label, self.project_btn, self.workspace_btn):
             widget.setEnabled(not active and not self._logging_in and not self._installing)
@@ -2818,7 +2897,9 @@ class AITab(QWidget):
         show_followups = self.rpc.ready and (self.rpc.busy or bool(self._run().redirect)) and not self.images.busy
         can_followup = self._can_followup()
         plain_queue = plain and (active or bool(self.current["outbox"]))
-        self.send_btn.setEnabled((not active or can_followup or plain_queue) and not self._logging_in and not self._installing and bool(self.current) and (plain or Path(self.work_dir).is_dir()))
+        self.send_btn.setEnabled(not archived and (not active or can_followup or plain_queue)
+                                 and not self._logging_in and not self._installing and bool(self.current)
+                                 and (plain or Path(self.work_dir).is_dir()))
         self.send_btn.setAccessibleName("В очередь" if show_followups or plain_queue else "Отправить сообщение")
         self.send_btn.setToolTip(self.queue_btn.toolTip() if show_followups or plain_queue else "Отправить сообщение")
         if plain:
@@ -2855,9 +2936,10 @@ class AITab(QWidget):
             # Only agent_end confirms successful completion; process errors mark interruption.
             self._save_timer.start(100)
 
-    def _can_followup(self):
-        return (self.rpc.ready and self.rpc.busy and not self._stopped and not self._pending and
-                not self.images.busy and not self._run().redirect)
+    def _can_followup(self, run=None):
+        run = run or self._run()
+        return (run.rpc.ready and run.rpc.busy and not run.stopped and not run.pending
+                and not run.images.busy and not run.redirect)
 
     def _followup_text_ready(self, text):
         if self._run().attachments:
@@ -2872,11 +2954,15 @@ class AITab(QWidget):
         text = self.input.toPlainText().strip()
         if not self._can_followup() or not self.clarify_btn.isEnabled() or not self._followup_text_ready(text):
             return
+        self._send_clarification(text)
+
+    def _send_clarification(self, text, queued_id=None):
         run = self._run()
-        request_id = str(uuid.uuid4())
+        request_id = queued_id or str(uuid.uuid4())
+        previous = self.current["outbox"].get(request_id)
         steer = bool(run.using_tools or run.steering)
         status = "steering" if steer else "redirecting"
-        if not self._write_outbox(request_id, {"text": text, "status": status}, clear_draft=True):
+        if not self._write_outbox(request_id, {"text": text, "status": status}, clear_draft=queued_id is None):
             return
         try:
             if steer:
@@ -2889,11 +2975,15 @@ class AITab(QWidget):
                 self._set_activity("Прерывает ответ для уточнения…", True)
         except RuntimeError as exc:
             self.current["draft"] = run.draft
-            self._write_outbox(request_id, None)
+            self._write_outbox(request_id, previous)
             self.status.setText(str(exc))
             self.status.show()
             return
-        self._followup_added()
+        if queued_id is None:
+            self._followup_added()
+        else:
+            run.followups.pop(request_id)
+            self._render()
 
     def _followup_added(self):
         self.input.clear()
@@ -3129,6 +3219,8 @@ class AITab(QWidget):
             run.agent_active = kind == "agent_start"
             if run.agent_active:
                 self._controls(True)
+                if run.followups:
+                    self._render()
         if kind == "response" and event.get("command") == "abort" and run.redirect and event.get("id") == run.redirect[0]:
             request_id, text = run.redirect
             if not event.get("success"):
@@ -3288,16 +3380,22 @@ class AITab(QWidget):
     def _complete_agent_turn(self):
         outcome = "stopped" if self._stopped else "failed" if self._task_error else "completed"
         self._finish_text_run(outcome)
-        followups = self._run().followups
-        if outcome == "completed" and followups:
-            request_id = next(iter(followups))
-            if self._run().files_grant != self._files_grant(self.current):
-                try:
-                    self._start_text_run(followups[request_id], request_id)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    self._error(str(exc))
-            else:
-                self._start_followup(request_id, followups[request_id])
+        self._send_next_followup()
+
+    def _send_next_followup(self):
+        run = self._run()
+        if not run.followups or run.pending or self.current.get("running") or self.current.get("outcome") != "completed":
+            return
+        request_id = next(iter(run.followups))
+        if run.editing_followup == request_id:
+            return
+        if run.files_grant != self._files_grant(self.current):
+            try:
+                self._start_text_run(run.followups[request_id], request_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._error(str(exc))
+        else:
+            self._start_followup(request_id, run.followups[request_id])
 
     def _finish_text_run(self, outcome):
         self._run().files_calls.clear()
@@ -3395,6 +3493,8 @@ class AITab(QWidget):
                     chat = next((chat for chat in self.store.chats if chat["id"] == params["chat_id"]), None)
                     if chat is None:
                         raise ValueError("ИИ-чат не найден. Найдите его через list_chats.")
+                    if chat.get("archived"):
+                        raise ValueError("Чат в архиве. Сначала верните его из архива.")
                     if chat.get("mode") == "text":
                         raise ValueError("Выберите чат в агентском режиме для передачи задачи.")
                     # An explicit idle chat_id is an allowed target selected by the user;
@@ -3597,7 +3697,7 @@ class AITab(QWidget):
                 raise ValueError("Некорректный запрос чата.")
             if event["title"] == "lanmessenger.list_chats":
                 query = str(params.get("query", "")).strip().casefold()
-                chats = self.store.chats
+                chats = [chat for chat in self.store.chats if not chat.get("archived")]
                 if query:
                     caller_id = self.current["id"]
                     chats = [chat for chat in chats if chat["id"] != caller_id and query in chat["title"].casefold()]
@@ -3659,7 +3759,7 @@ class AITab(QWidget):
                                 if profile["id"] == selection.get("profile_id")), None)
                 target = " · ".join(part for part in (profile["name"] if profile else "", selection.get("model")) if part)
                 messages.append({"id": request_id, "role": "user", "text": entry["text"], "status": entry["status"],
-                                 "text_chat": True, "queue_target": target})
+                                 "text_chat": True, "queue_target": target, "archived": bool(chat.get("archived"))})
             self.output.set_messages(messages, scroll_to_end=scroll_to_end, text_chat=True)
             return
         pending = [(request_id, text, "steering") for request_id, text in run.steering.items()]
@@ -3694,8 +3794,10 @@ class AITab(QWidget):
                 if message.get("result"):
                     card["result"] = message["result"]
                 messages.append(card)
+        can_clarify = run.agent_active and self._can_followup(run)
         self.output.set_messages(messages + list(linked.values()) + [
-            {"id": request_id, "role": "user", "text": run.rpc.redact(text), "status": status}
+            {"id": request_id, "role": "user", "text": run.rpc.redact(text), "status": status,
+             "can_clarify": status == "queued" and can_clarify, "archived": bool(chat.get("archived"))}
             for request_id, text, status in pending], scroll_to_end=scroll_to_end)
 
     def _start_auth(self):

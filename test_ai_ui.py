@@ -926,6 +926,119 @@ class AITabTests(unittest.TestCase):
                 tab.shutdown()
                 tab.close()
 
+    def test_agent_enter_queue_can_promote_one_message_and_keep_draft_and_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab.show()
+                tab._begin_task("Задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                for text in ("После задачи", "Срочно", "Лишнее", "Последнее"):
+                    tab.input.setPlainText(text)
+                    QTest.keyClick(tab.input, Qt.Key.Key_Return)
+                first, urgent, extra, last = tab._run().followups
+                tab.input.setPlainText("Черновик")
+
+                def button(key, title):
+                    return next(b for b in tab.output.rows[key].findChildren(QPushButton) if b.text() == title)
+
+                self.assertFalse(button(urgent, "Уточнить сейчас").isEnabled())
+                tab._event({"type": "agent_start"})
+                with patch("app.ui.ai_tab.QInputDialog.getMultiLineText", return_value=("Уточнение", True)):
+                    button(urgent, "Изменить").click()
+                    APP.processEvents()
+                button(extra, "Убрать").click()
+                APP.processEvents()
+                self.assertNotIn(extra, tab.current["outbox"])
+                self.assertNotIn(extra, tab.output.rows)
+                with patch.object(tab.rpc, "command") as command:
+                    QTest.mouseClick(button(urgent, "Уточнить сейчас"), Qt.MouseButton.LeftButton)
+                    APP.processEvents()
+                    tab._recover_followup(urgent, "clarify")
+                    command.assert_called_once_with({"id": urgent, "type": "abort"})
+                    self.assertEqual(list(tab._run().followups), [first, last])
+                    self.assertEqual(tab.current["outbox"][urgent]["status"], "redirecting")
+                    tab.rpc._set_busy(False)
+                    tab._event({"type": "agent_end"})
+                    tab._event({"type": "response", "command": "abort", "id": urgent, "success": True})
+                    for expected in ("Уточнение", "После задачи", "Последнее"):
+                        prompt = command.call_args.args[0]
+                        self.assertEqual(prompt["message"], expected)
+                        tab._event({"type": "response", "command": "prompt", "id": prompt["id"], "success": True})
+                        tab.rpc._set_busy(False)
+                        tab._event({"type": "agent_end"})
+                    self.assertEqual(command.call_count, 4)
+                self.assertFalse(tab.current["outbox"])
+                self.assertEqual(tab.input.toPlainText(), "Черновик")
+                self.assertEqual([m["text"] for m in tab.current["messages"] if m["role"] == "user"],
+                                 ["Задача", "Уточнение", "После задачи", "Последнее"])
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_promote_queue_during_tool_rolls_back_on_error_and_steers_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab._begin_task("Задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab._event({"type": "agent_start"})
+                tab._event({"type": "tool_execution_start", "toolCallId": "read-1", "toolName": "read"})
+                tab.input.setPlainText("Проверь ещё")
+                QTest.keyClick(tab.input, Qt.Key.Key_Return)
+                request_id = next(iter(tab._run().followups))
+                tab.input.setPlainText("Новый черновик")
+                with patch.object(tab.rpc, "command") as command:
+                    with patch.object(tab.store, "save", side_effect=OSError("Нет места")):
+                        tab._recover_followup(request_id, "clarify")
+                    command.assert_not_called()
+                    with patch.object(tab.rpc, "steer", side_effect=RuntimeError("Недоступен")):
+                        tab._recover_followup(request_id, "clarify")
+                    self.assertEqual(tab.current["outbox"][request_id]["status"], "queued")
+                    self.assertEqual(tab._run().followups[request_id], "Проверь ещё")
+                    tab._recover_followup(request_id, "clarify")
+                    tab._recover_followup(request_id, "remove")
+                    self.assertEqual(tab.current["outbox"][request_id]["status"], "steering")
+                    self.assertFalse(tab._run().followups)
+                    tab._event({"type": "message_start", "message": {"role": "user", "content": "Проверь ещё"}})
+                    tab.rpc._set_busy(False)
+                    tab._event({"type": "agent_end"})
+                    command.assert_called_once_with({"id": request_id, "type": "steer", "message": "Проверь ещё"})
+                self.assertFalse(tab.current["outbox"])
+                self.assertEqual(tab.input.toPlainText(), "Новый черновик")
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_agent_finishing_during_queue_edit_waits_for_updated_text(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab._begin_task("Задача")
+                tab.rpc.ready = True
+                tab.rpc._set_busy(True)
+                tab._event({"type": "agent_start"})
+                tab.input.setPlainText("Исходный текст")
+                tab.queue_btn.click()
+                request_id = next(iter(tab._run().followups))
+
+                def finish_while_editing(*args):
+                    tab.rpc._set_busy(False)
+                    tab._event({"type": "agent_end"})
+                    command.assert_not_called()
+                    return "Исправлено", True
+
+                with patch.object(tab.rpc, "command") as command, patch(
+                        "app.ui.ai_tab.QInputDialog.getMultiLineText", side_effect=finish_while_editing):
+                    tab._recover_followup(request_id, "edit")
+                    self.assertEqual(command.call_count, 1)
+                    self.assertEqual(command.call_args.args[0]["message"], "Исправлено")
+            finally:
+                tab.shutdown()
+                tab.close()
+
     def test_followup_pill_sits_above_the_composer_without_moving_send_arrow(self):
         with tempfile.TemporaryDirectory() as root:
             tab = AITab(data_dir=root, work_dir=root)
@@ -1195,6 +1308,101 @@ class AITabTests(unittest.TestCase):
                 self.assertEqual(reopened["outbox"], {})
                 self.assertEqual([msg["text"] for msg in reopened["messages"] if msg["role"] == "user"],
                                  ["Второй вопрос"])
+            finally:
+                tab.shutdown()
+                tab.close()
+
+    def test_archive_menu_preserves_session_draft_links_and_only_moves_selected_chat(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab.show()
+                parent = tab.current
+                parent.update(title="Главный", pinned=True)
+                parent["messages"].append({"id": "memo", "role": "user", "text": "Переписка"})
+                tab.input.setPlainText("Черновик")
+                tab._new_chat()
+                child = tab.current
+                child.update(title="Исполнитель", delegated=True, parent_chat_id=parent["id"])
+                tab.store.agent_links["link"] = {"id": "link", "source": parent["id"], "target": child["id"],
+                                                  "question": "Вопрос", "status": "completed"}
+                tab._fill_chats()
+                tab._open_ai_chat(parent["id"])
+                APP.processEvents()
+                tree = tab.chat_list
+                item = tree.items[parent["id"]]
+                self.assertIs(tree.items[child["id"]].parent(), item)
+                tab._chat_context_menu(tree.visualItemRect(item).center())
+                menu = next(menu for menu in tree.findChildren(QMenu) if menu.actions())
+                next(a for a in menu.actions() if a.text() == "В архив").trigger()
+                menu.close()
+                APP.processEvents()
+                self.assertIs(tab.current, child)
+                self.assertIs(tree.items[child["id"]].parent(), tree.topLevelItem(0))
+                self.assertEqual(tree.topLevelItem(1).text(0), "Архив (1)")
+                self.assertFalse(tree.topLevelItem(1).isExpanded())
+                self.assertIs(tree.items[parent["id"]].parent(), tree.topLevelItem(1))
+                with patch.object(tab.rpc, "command") as command:
+                    tab._read_chat_request({"title": "lanmessenger.list_chats", "id": "list"})
+                    result = json.loads(command.call_args.args[0]["value"])
+                    self.assertEqual([chat["id"] for chat in result["chats"]], [child["id"]])
+                    tab._agent_request({"title": "lanmessenger.ask_agent", "id": "ask",
+                                        "placeholder": json.dumps({"chat_id": parent["id"], "question": "Статус?"})})
+                    self.assertIn("в архиве", json.loads(command.call_args.args[0]["value"])["error"])
+            finally:
+                tab.shutdown()
+                tab.close()
+            reopened = AITab(data_dir=root, work_dir=root)
+            try:
+                reopened.show()
+                self.assertEqual(reopened.current["id"], child["id"])
+                self.assertIn("link", reopened.store.agent_links)
+                reopened._open_agent_message(parent["id"], "memo")
+                self.assertIn("Переписка", reopened.output.toPlainText())
+                self.assertTrue(reopened.restore_chat_btn.isVisible())
+                self.assertFalse(reopened.composer.isVisible())
+                self.assertFalse(reopened.send_btn.isEnabled())
+                reopened.restore_chat_btn.click()
+                self.assertTrue(reopened.composer.isVisible())
+                self.assertEqual(reopened.input.toPlainText(), "Черновик")
+                self.assertEqual(reopened.current["session"], parent["session"])
+                self.assertTrue(reopened.current["pinned"])
+                tree = reopened.chat_list
+                self.assertEqual(tree.topLevelItemCount(), 1)
+                self.assertIs(tree.items[child["id"]].parent(), tree.items[parent["id"]])
+                saved = json.loads(Path(root, "state.json").read_text(encoding="utf-8"))
+                self.assertFalse(any(c.get("archived") for c in saved["chats"]))
+            finally:
+                reopened.shutdown()
+                reopened.close()
+
+    def test_archive_protects_busy_and_last_plain_chat_and_recovers_on_failed_save(self):
+        with tempfile.TemporaryDirectory() as root:
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                tab.show()
+                agent = tab.current
+                agent["running"] = True
+                tab._set_chat_archived(agent["id"], True)
+                self.assertFalse(agent.get("archived"))
+                agent["running"] = False
+                tab._new_chat("text")
+                plain = tab.current
+                tab._set_chat_archived(agent["id"], True)
+                self.assertIs(tab.current, plain)
+                with patch.object(tab.store, "save", side_effect=OSError("Нет места")):
+                    tab._set_chat_archived(plain["id"], True)
+                self.assertFalse(plain.get("archived"))
+                self.assertTrue(tab.composer.isVisible())
+                tab._set_chat_archived(plain["id"], True)
+                self.assertEqual(tab.chat_list.topLevelItemCount(), 1)
+                self.assertEqual(tab.chat_list.topLevelItem(0).text(0), "Архив (2)")
+                self.assertTrue(tab.restore_chat_btn.isVisible())
+                tab.restore_chat_btn.click()
+                self.assertIs(tab.current, plain)
+                self.assertTrue(tab._is_plain_chat())
+                self.assertTrue(tab.send_btn.isEnabled())
+                self.assertEqual(tab.chat_list.topLevelItem(1).text(0), "Архив (1)")
             finally:
                 tab.shutdown()
                 tab.close()
