@@ -188,6 +188,7 @@ class AITabTests(unittest.TestCase):
 
     def test_api_queue_edits_waiting_questions_and_sends_in_order_from_their_chat(self):
         calls = []
+        conversation_ids = []
         release_first = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -196,6 +197,7 @@ class AITabTests(unittest.TestCase):
 
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                conversation_ids.append(self.headers.get("X-Conversation-Id"))
                 calls.append((self.path, self.headers.get("Authorization"), payload))
                 if payload["messages"][-1]["content"] == "Первый вопрос":
                     release_first.wait(8)
@@ -264,6 +266,7 @@ class AITabTests(unittest.TestCase):
                     self.assertEqual(payload, {"model": "model-a", "stream": True, "messages": [
                         {"role": "assistant", "content": "Ответ"}, {"role": "user", "content": expected}]})
                 self.assertEqual([path for path, _, _ in calls], ["/v1/chat/completions"] * 3)
+                self.assertEqual(conversation_ids, [first["id"]] * 3)
                 messages = {message["id"]: message for message in first["messages"]}
                 self.assertEqual(messages[second_id]["text"], "Исправленный вопрос")
                 self.assertEqual(messages[last_id]["text"], "Оставить этот")
@@ -358,6 +361,7 @@ class AITabTests(unittest.TestCase):
 
     def test_api_stop_before_confirmation_pauses_queue_and_reopen_requires_explicit_retry(self):
         calls = []
+        conversation_ids = []
         release_first = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -366,6 +370,7 @@ class AITabTests(unittest.TestCase):
 
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                conversation_ids.append(self.headers.get("X-Conversation-Id"))
                 calls.append(payload["messages"][-1]["content"])
                 if len(calls) == 1:
                     release_first.wait(8)
@@ -410,16 +415,64 @@ class AITabTests(unittest.TestCase):
                     reopened._recover_followup(first, "send")
                     reopened._recover_followup(first, "send")
                 wait_for(lambda: calls == ["Первый", "Первый", "Второй"] and not reopened._task_busy())
+                self.assertEqual(conversation_ids, [reopened.current["id"]] * 3)
                 self.assertEqual(reopened.current["outbox"], {})
                 self.assertEqual(reopened.input.toPlainText(), "Черновик")
                 self.assertEqual([msg["id"] for msg in reopened.current["messages"] if msg["role"] == "user"],
                                  [first, second])
+                reopened._new_chat("text")
+                reopened.input.setPlainText("Другой диалог")
+                reopened._send()
+                wait_for(lambda: len(calls) == 4 and not reopened._task_busy())
+                self.assertNotEqual(conversation_ids[0], conversation_ids[-1])
+                self.assertEqual(conversation_ids[-1], reopened.current["id"])
             finally:
                 release_first.set()
                 if reopened:
                     reopened.shutdown(); reopened.close()
                 tab.shutdown(); tab.close()
                 server.shutdown(); worker.join()
+
+    def test_session_error_identifies_header_without_suggesting_runtime_or_replaying(self):
+        detail = "Session ID required. Send X-Conversation-Id."
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                calls.append(self.headers.get("X-Conversation-Id"))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"detail": detail}).encode())
+
+        with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            tab = AITab(data_dir=root, work_dir=root)
+            try:
+                guidance = tab._error_guidance("400 " + detail)
+                self.assertIn("идентификатор чата", guidance)
+                self.assertNotIn("Runtime", guidance)
+                tab.provider.setCurrentIndex(tab.provider.findData("lanmessenger-api"))
+                tab.endpoint.setText(f"http://127.0.0.1:{server.server_port}/v1")
+                tab.model.setEditText("test-model")
+                tab._new_chat("text")
+                tab.input.setPlainText("Сохрани вопрос")
+                tab._send()
+                wait_for(lambda: tab.current.get("outcome") == "failed")
+                self.assertEqual(calls, [tab.current["id"]])
+                self.assertIn("идентификатор чата", tab.current["last_error"])
+                self.assertIn(detail, tab.current["last_error"])
+                self.assertEqual(next(iter(tab.current["outbox"].values()))["text"], "Сохрани вопрос")
+            finally:
+                tab.shutdown()
+                tab.close()
+                server.shutdown()
+                worker.join()
 
     def test_role_inspector_shows_role_model_and_capabilities(self):
         with tempfile.TemporaryDirectory() as root:

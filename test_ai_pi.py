@@ -34,6 +34,15 @@ class LocalAPI(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(request)
+        if hasattr(self.server, "conversation_ids"):
+            identity = self.headers.get("X-Conversation-Id")
+            self.server.conversation_ids.append(identity)
+            if not identity:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"detail":"Session ID required. Send X-Conversation-Id."}')
+                return
         request_number = len(self.server.requests)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -138,6 +147,7 @@ console.log(getGlobalDispatcher().constructor.name);
         with tempfile.TemporaryDirectory() as root:
             server = ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI)
             server.requests = []
+            server.conversation_ids = []
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             rpc = PiProcess()
@@ -145,7 +155,8 @@ console.log(getGlobalDispatcher().constructor.name);
             rpc.received.connect(events.append)
             rpc.error.connect(errors.append)
             config = {"provider": "lanmessenger-api", "model": "test-model", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "thinking": "xhigh"}
-            env = prepare_environment(Path(root), config, "local-test-key")
+            chat_id = "0b03f86b-3d91-43d9-a0af-1195a4d407fe"
+            env = prepare_environment(Path(root), config, "local-test-key", chat_id=chat_id)
             if sys.platform == "win32":
                 env["LANMESSENGER_SHELL"] = str(Path(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
             session = str(Path(root, "session.jsonl"))
@@ -183,6 +194,10 @@ console.log(getGlobalDispatcher().constructor.name);
                 self.assertEqual(sum(m.get("role") == "user" for m in messages), 3)
                 self.assertEqual(len(server.requests), 4)
                 self.assertTrue(Path(session).exists())
+                rpc.send_prompt("Продолжи после перезапуска")
+                wait_for(lambda: any(e.get("type") == "agent_end" for e in events) or errors)
+                self.assertEqual(errors, [])
+                self.assertEqual(server.conversation_ids, [chat_id] * 5)
             finally:
                 rpc.shutdown()
                 server.shutdown()

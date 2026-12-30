@@ -318,6 +318,7 @@ class ImageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             server = ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI)
             server.requests = []
+            server.conversation_ids = []
             server.tool_plan = lambda *_args: None
             release = threading.Event()
             server.after_delta = lambda number: release.wait(20) if number == 1 else None
@@ -340,6 +341,7 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(tab.current["outcome"], "completed", tab.current.get("last_error"))
                 self.assertEqual([next(message_text(row) for row in reversed(request["messages"]) if row["role"] == "user")
                                   for request in server.requests], ["Первая задача", "Уточнение к текущей задаче", "Это после задачи"])
+                self.assertEqual(server.conversation_ids, [tab.current["id"]] * 3)
                 self.assertEqual([row["role"] for row in tab.current["messages"]], ["user", "assistant"] * 3)
                 self.assertEqual(tab.current["messages"][1]["text"], "Файл создан локальным агентом.")
                 self.assertEqual(tab.current["messages"][1]["status"], "stopped")
@@ -919,6 +921,7 @@ class ImageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             server = ThreadingHTTPServer(("127.0.0.1", 0), LocalAPI)
             server.requests = []
+            server.conversation_ids = []
             answers = []
             tool_errors = []
 
@@ -969,6 +972,9 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(child["model"], "worker-model")
                 self.assertEqual(child["outcome"], "completed")
                 child_id = child["id"]
+                self.assertNotEqual(parent["id"], child_id)
+                self.assertEqual(server.conversation_ids, [
+                    child_id if call["model"] == "worker-model" else parent["id"] for call in server.requests])
                 links = list(tab.store.agent_links.values())
                 self.assertEqual([link["tool_id"] for link in links], ["ask_1", "ask_2"])
                 self.assertTrue(all(link["status"] == "completed" and link["target"] == child_id for link in links))

@@ -414,7 +414,14 @@ def rpc_command(configured=""):
     return program, [str(Path(__file__).with_name("ai_rpc.mjs")), str(module)], module
 
 
-def prepare_environment(root: Path, config: dict, key: str) -> dict:
+def api_conversation_id(chat_id: str) -> str:
+    try:
+        return str(uuid.UUID(chat_id))
+    except ValueError:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"lanmessenger:chat:{chat_id}"))
+
+
+def prepare_environment(root: Path, config: dict, key: str, *, chat_id: str = "") -> dict:
     from .ai_installer import managed_shell, runtime_environment
     agent = root / "pi"
     agent.mkdir(exist_ok=True)
@@ -464,7 +471,10 @@ def prepare_environment(root: Path, config: dict, key: str) -> dict:
                   "apiKey": "LANMESSENGER_AI_KEY", "authHeader": True,
                   "models": [model_definition]}}}
         (agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
-        env["LANMESSENGER_MODEL_CONFIG"] = json.dumps(models["providers"]["lanmessenger-api"])
+        provider = models["providers"]["lanmessenger-api"]
+        if chat_id:
+            provider["headers"] = {"X-Conversation-Id": api_conversation_id(chat_id)}
+        env["LANMESSENGER_MODEL_CONFIG"] = json.dumps(provider)
     return env
 
 

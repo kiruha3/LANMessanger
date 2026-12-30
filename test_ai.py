@@ -141,11 +141,23 @@ class AIStateTests(unittest.TestCase):
 
     def test_custom_endpoint_uses_child_environment_without_saving_key(self):
         with tempfile.TemporaryDirectory() as root:
-            env = prepare_environment(Path(root), {"provider": "lanmessenger-api", "model": "local", "endpoint": "http://127.0.0.1:8080/v1"}, "private-value")
+            chat_id = "ebd48b4e-0100-4636-80fa-e97f6686381e"
+            connection = {"provider": "lanmessenger-api", "model": "local", "endpoint": "http://127.0.0.1:8080/v1"}
+            env = prepare_environment(Path(root), connection, "private-value", chat_id=chat_id)
             self.assertEqual(env["LANMESSENGER_AI_KEY"], "private-value")
+            self.assertEqual(json.loads(env["LANMESSENGER_MODEL_CONFIG"])["headers"], {"X-Conversation-Id": chat_id})
             config = Path(root, "pi", "models.json").read_text()
             self.assertNotIn("private-value", config)
+            self.assertNotIn(chat_id, config)
             self.assertIn("LANMESSENGER_AI_KEY", config)
+
+    def test_legacy_dialog_id_is_stable_and_safe_in_headers(self):
+        from app.core.ai import api_conversation_id
+        legacy = "!старый чат\r\nX-Other: value"
+        identity = api_conversation_id(legacy)
+        self.assertRegex(identity, r"^[a-f0-9-]{36}$")
+        self.assertEqual(identity, api_conversation_id(legacy))
+        self.assertNotEqual(identity, api_conversation_id("другой чат"))
 
     def test_saved_account_cannot_silently_override_typed_api_key(self):
         with tempfile.TemporaryDirectory() as root:

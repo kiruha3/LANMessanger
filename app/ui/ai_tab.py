@@ -2278,7 +2278,7 @@ class AITab(QWidget):
             self.status.hide()
             self.error_settings_btn.hide()
         self._update_chat_item(chat)
-        api.start(url, selection["model"], key, messages)
+        api.start(url, selection["model"], key, messages, chat_id=chat["id"])
         self._controls(True)
         self._set_activity("Ожидает ответа модели…", True)
         self._render()
@@ -2389,7 +2389,7 @@ class AITab(QWidget):
         if not Path(folder).is_dir():
             raise ValueError("Рабочая папка недоступна. Нажмите «Добавить папку…» и выберите существующий проект.")
         root = self.store.root if run.profile_id == "default" else self.store.root / "profiles" / run.profile_id
-        env = prepare_environment(root, config, run.key)
+        env = prepare_environment(root, config, run.key, chat_id=run.chat["id"])
         env["LANMESSENGER_IMAGE_ACCOUNTS"] = json.dumps(
             [{"id": p["id"], "name": p["name"], "model": p["config"]["model"], "default": p["default"]}
              for p in run.image_connections], ensure_ascii=False)
@@ -3176,6 +3176,9 @@ class AITab(QWidget):
         if key:
             text = text.replace(key, "<ключ скрыт>")
         lower = text.lower()
+        if "session id required" in lower or "x-conversation-id" in lower:
+            return ("API не принял идентификатор чата. Проверьте, что прокси передаёт заголовок "
+                    f"X-Conversation-Id, и повторите запрос в этом чате.\n{text}")
         if self._is_plain_chat():
             if any(token in lower for token in ("context_length", "context window", "too many tokens", "maximum context", "context overflow")):
                 return "История превышает лимит модели. Уменьшите число ответов в поле «Контекст» и повторите запрос."

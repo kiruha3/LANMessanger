@@ -3,6 +3,8 @@ import json
 from PyQt6.QtCore import QObject, QUrl, pyqtSignal
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from .ai import api_conversation_id
+
 
 DEFAULT_CONTEXT_ANSWERS = 10
 
@@ -45,13 +47,14 @@ class TextCompletion(QObject):
     def busy(self):
         return self._reply is not None
 
-    def start(self, url, model, key, messages):
+    def start(self, url, model, key, messages, *, chat_id):
         request = QNetworkRequest(url)
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         request.setTransferTimeout(120_000)
         request.setRawHeader(b"Content-Type", b"application/json")
         request.setRawHeader(b"Accept", b"text/event-stream, application/json")
+        request.setRawHeader(b"X-Conversation-Id", api_conversation_id(chat_id).encode("ascii"))
         if key:
             request.setRawHeader(b"Authorization", ("Bearer " + key).encode())
         payload = {"model": model, "stream": True, "messages": messages}
@@ -158,7 +161,8 @@ class TextCompletion(QObject):
                 self._fail("Ошибка соединения с API. " + reply.errorString())
                 return
             try:
-                detail = self._error_text(json.loads(self._body).get("error", ""))
+                payload = json.loads(self._body)
+                detail = self._error_text(payload.get("error") or payload.get("detail", ""))
             except (ValueError, AttributeError, RecursionError):
                 detail = ""
             rejected = status in (400, 401, 403, 404, 405, 413, 415, 422, 429)
